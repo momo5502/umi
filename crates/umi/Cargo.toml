@@ -12,5 +12,5 @@ iced-x86 = { version = "1.21", default-features = false, features = ["std", "cod
 windows-sys.workspace = true
 
 [dev-dependencies]
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "block_encoder"] }
 windows-sys.workspace = true

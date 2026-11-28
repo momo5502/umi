@@ -59,6 +59,8 @@ pub struct Engine {
     /// Writable guest pages holding translated code, made host-read-only so a guest store faults
     /// and invalidates (SMC, ARCHITECTURE §8).
     code_pages: Mutex<HashSet<u64>>,
+    /// Treat host-executable memory outside guest mappings as executable guest code.
+    host_code: std::sync::atomic::AtomicBool,
     caps: crate::host::HostCaps,
 }
 
@@ -82,7 +84,7 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), host_code: Default::default(), caps }))
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
@@ -173,7 +175,18 @@ impl Engine {
 
     /// Whether `[addr, addr+len)` lies in one executable guest mapping.
     pub fn is_executable(&self, addr: u64, len: u64) -> bool {
-        self.covering(addr, len).is_some_and(|(_, m)| m.prot.contains(Prot::X))
+        match self.covering(addr, len) {
+            Some((_, m)) => m.prot.contains(Prot::X),
+            None => self.host_code.load(Ordering::Relaxed) && memory::host_executable(addr, len),
+        }
+    }
+
+    /// Instrumentation mode: let guests execute the host process's own code (any host-executable
+    /// memory outside guest mappings counts as executable guest code). Data accesses always were
+    /// identity-mapped host accesses; this extends that to instruction fetches.
+    pub fn set_host_code(&self, on: bool) {
+        self.host_code.store(on, Ordering::Relaxed);
+        self.code_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Write guest memory regardless of guest protection, and invalidate translations.

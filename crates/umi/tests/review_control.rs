@@ -68,20 +68,13 @@ fn global_hooks_do_not_consume_budget_and_resume_each_instruction_once() {
     assert_eq!(g.cpu.run(), Exit::Hook { pc: labels[0] });
     assert_eq!(g.cpu.budget_left(), Some(1));
     assert_eq!(g.cpu.state().gpr[reg::RAX], 1);
-    // Both exit orders are valid: the hook itself retires no instruction.
-    let hooked = match g.cpu.run() {
-        Exit::BudgetExhausted => false,
-        Exit::Hook { pc } if pc == labels[1] => true,
-        exit => panic!("expected exhaustion or a pre-instruction hook, got {exit:?}"),
-    };
+    assert_eq!(g.cpu.run(), Exit::BudgetExhausted);
     assert_eq!(g.cpu.state().rip, labels[1]);
     assert_eq!(g.cpu.state().gpr[reg::RAX], 2);
     assert_eq!(g.cpu.budget_left(), Some(0));
     g.cpu.set_budget(Some(1));
-    if !hooked {
-        assert_eq!(g.cpu.run(), Exit::Hook { pc: labels[1] });
-        assert_eq!(g.cpu.budget_left(), Some(1));
-    }
+    assert_eq!(g.cpu.run(), Exit::Hook { pc: labels[1] });
+    assert_eq!(g.cpu.budget_left(), Some(1));
     assert_eq!(g.syscall(), labels[1]);
     assert_eq!(g.cpu.budget_left(), Some(0));
 }

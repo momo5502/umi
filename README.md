@@ -6,9 +6,9 @@ The design combines a DynamoRIO-style execution model with an embeddable CPU int
 
 ## Status
 
-The initial x86/x64 translator and Rust execution API are implemented (P1 M1/M2): native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests execute natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution.
+The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, exact budgets, async stop and single-vCPU self-modifying code are implemented.
 
-Segment virtualization, guest-store self-modifying code, hooks, budgets and virtual single-stepping are not implemented yet. Far RIP-relative operands report `Exit::Unsupported`. The spike runner is not a general executable loader.
+Selector operations, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. Virtual single-stepping and the C/C++ interface are not implemented yet. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
 
 Windows x64 is the first host target. Linux and FreeBSD are planned. Rust and iced-x86 provide the implementation foundation; a C ABI and C++ interface are planned.
 
@@ -62,7 +62,7 @@ assert!(matches!(cpu.run(), Exit::Syscall { .. }));
 assert_eq!(cpu.state().gpr[reg::RAX], 42);
 ```
 
-`run()` returns to the embedder; it does not execute a host syscall for the guest. Unsupported instructions return `Exit::Unsupported` before executing that instruction. The current low-address cache limits RIP-relative reach, so this example deliberately uses low guest addresses.
+`run()` returns to the embedder; it does not execute a host syscall for the guest. Unsupported instructions return `Exit::Unsupported` before executing that instruction. Near-guest cache regions support ordinary RIP-relative references in high-address x64 code; source mappings and reachable cache space must still be available.
 
 For x86 guest code, select `cpu.set_mode(umi::Mode::X86)` and use 32-bit instruction encodings. Guest x86 code and stacks must be below 4 GiB. `set_code_selectors(x86, x64)` configures which guest selectors designate each mode for emulated far transfers.
 
@@ -71,6 +71,7 @@ For x86 guest code, select `cpu.set_mode(umi::Mode::X86)` and use 32-bit instruc
 - **Not a sandbox.** Guest and host share an address space. Guest code can corrupt mapped host memory; syscall interception is not isolation.
 - **Identity memory.** Guest addresses are host addresses. Occupied host mappings cannot be replaced; fixed guest mappings may fail.
 - **Native stack contract on Windows.** The guest needs a usable stack. A fault with an invalid guest stack pointer can terminate the entire host process before Umi receives the exception. Guest code must not rely on live data below its stack pointer.
+- **SMC coherence is single-vCPU.** Code invalidation does not yet interrupt another vCPU already running linked stale code; concurrent vCPU execution is not a supported coherence model.
 - **Host-supported ISA.** Umi does not aim to emulate CPU extensions absent from the host. Instrumentation and exact stepping add overhead; they are not the fast execution path.
 
 ## Design

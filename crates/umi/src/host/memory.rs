@@ -141,6 +141,23 @@ impl Bump {
     }
 }
 
+/// Whether `[addr, addr+len)` is committed host memory with an executable protection.
+pub fn host_executable(addr: u64, len: u64) -> bool {
+    let mut a = addr;
+    while a < addr + len {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        if unsafe { VirtualQuery(a as *const _, &mut mbi, core::mem::size_of_val(&mbi)) } == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        let exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if mbi.Protect & exec == 0 || mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+            return false;
+        }
+        a = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+    }
+    true
+}
+
 pub fn flush_icache(addr: u64, size: usize) {
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(GetCurrentProcess(), addr as *const _, size);
