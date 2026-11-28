@@ -416,6 +416,7 @@ impl VcpuShared {
         for &(p, rel) in links.iter() {
             // SAFETY: a link rel32 inside the vCPU's cache; its thread is suspended or not in run.
             unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
+            memory::flush_icache(p, 4); // before the thread resumes
         }
         links.clear();
         self.reset_ibl();
@@ -880,6 +881,7 @@ impl Vcpu {
             if s.orig != 0 {
                 // SAFETY: a link rel32 in our cache; this thread is in the dispatcher.
                 unsafe { core::ptr::write_unaligned(s.patch as *mut i32, s.orig) };
+                memory::flush_icache(s.patch, 4);
             }
         }
     }
