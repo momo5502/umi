@@ -93,6 +93,22 @@ fn saved_fip_survives_a_cache_flush() {
 }
 
 #[test]
+fn saved_fip_can_be_normalized_before_moving_xsave_state() {
+    let base = 0x0B3C_0000;
+    let (_e, mut cpu, l) = guest(base, 64, |a| {
+        let mut fl = a.create_label();
+        a.set_label(&mut fl).unwrap();
+        a.fld1().unwrap();
+        a.syscall().unwrap();
+        vec![fl]
+    });
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    cpu.normalize_fip();
+    let fip = u64::from_le_bytes(cpu.xsave_area()[8..16].try_into().unwrap());
+    assert_eq!(fip, expected_fxsave_fip(l[0]));
+}
+
+#[test]
 fn x86_fnsave_reports_fip_although_it_resets_the_fpu() {
     // 32-bit fnsave (108 bytes): FIP at +12. fnsave reinitializes the FPU after storing.
     let base = 0x0B28_0000;

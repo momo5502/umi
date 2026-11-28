@@ -1039,6 +1039,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
             return Err(Exit::Fault { pc: ip, fault });
         }
         let next = ins.next_ip();
+        // Keep loop/jcxz-family instructions at block starts: unusual address/operand-size forms
+        // can then be rejected at their own PC without discarding earlier guest instructions.
+        if count > 0 && matches!(ins.mnemonic(), Loop | Loope | Loopne | Jcxz | Jecxz | Jrcxz) {
+            fallthrough = Some(ip);
+            break;
+        }
         count += 1;
         guest_pcs.push(ip);
         em.source_end = em.source_end.max(next);

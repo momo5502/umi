@@ -400,3 +400,17 @@ fn unsupported_is_reported_before_executing() {
     assert_eq!(g.cpu.state().gpr[reg::RAX], 7);
     assert_eq!(g.cpu.state().rip, g.code + 5);
 }
+
+#[test]
+fn unusual_loop_is_reported_after_prior_instructions_retire() {
+    let mut g = guest(0x01F8_0000, |a, _| {
+        a.inc(rax).unwrap();
+        a.db(&[0x67, 0xE2, 0xFD]).unwrap(); // addr32 loop in 64-bit mode
+    });
+    match g.cpu.run() {
+        Exit::Unsupported { pc, .. } => assert_eq!(pc, g.code + 3),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 1);
+    assert_eq!(g.cpu.state().rip, g.code + 3);
+}

@@ -984,6 +984,12 @@ impl Vcpu {
         &mut self.ctx_mut().xsave.0[..n]
     }
 
+    /// Replace a code-cache x87 FIP in the saved XSAVE image with its guest instruction address.
+    /// Embedders moving this state to another vCPU must call this before copying `xsave_area`.
+    pub fn normalize_fip(&mut self) {
+        self.fix_saved_fip();
+    }
+
     /// Read XMM register `i` (0-15) from the saved guest state.
     pub fn xmm(&self, i: usize) -> u128 {
         let o = 160 + i * 16;
