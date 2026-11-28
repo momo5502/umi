@@ -56,8 +56,7 @@ int main() {
         double n = native_cycles(k.f, N, &rn);
         double q = qbdi_cycles(k.f, N, &rq);
         if (q < 0) {
-            printf("  %-20s QBDI setup/execution failed (step %d)
-", k.name, int(-q));
+            printf("  %-20s QBDI setup/execution failed (step %d)\n", k.name, int(-q));
             ok = false;
             continue;
         }
