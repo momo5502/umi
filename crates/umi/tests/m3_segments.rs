@@ -177,3 +177,21 @@ fn far_pointer_through_fs() {
     assert_eq!(g.cpu.mode(), Mode::X64);
     assert_eq!(g.cpu.state().gpr[reg::RAX], 0x1_2345_6789);
 }
+
+#[test]
+fn pop_to_gs_rsp_uses_the_incremented_rsp() {
+    // pop qword gs:[rsp]: the destination address is computed after RSP += 8.
+    let mut g = guest(0x02D0_0000, 64, |a| {
+        a.push(0x4242).unwrap();
+        a.pop(qword_ptr(rsp).gs()).unwrap();
+        a.syscall().unwrap();
+    });
+    let teb = g.teb;
+    g.cpu.state_mut().gs_base = teb;
+    let sp0 = g.cpu.state().gpr[reg::RSP];
+    // gs:[rsp_after] = teb + sp0, which must lie inside the RW mapping for the test: shift gs.
+    g.cpu.state_mut().gs_base = teb.wrapping_sub(sp0) + 0x100;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(get(&g, 0x100), 0x4242);
+    assert_eq!(g.cpu.state().gpr[reg::RSP], sp0);
+}

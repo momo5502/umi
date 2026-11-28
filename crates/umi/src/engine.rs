@@ -10,7 +10,7 @@ use crate::host::memory::{self, Bump, LowRegion, MemError};
 use crate::host::veh;
 use crate::state::*;
 use crate::stubs::{self, Stubs};
-use crate::translate::{self, Block, Env, Site, SiteKind};
+use crate::translate::{self, Block, Env, Policy, Site, SiteKind};
 use iced_x86::code_asm::{CodeAssembler, CodeLabel};
 use iced_x86::{BlockEncoderOptions, Code, Instruction, MemorySize, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +36,10 @@ impl From<MemError> for Error {
 
 const PAGE: u64 = 0x1000;
 
+/// Largest per-block budget chunk. The flags-free block-entry check treats a nonzero top byte of
+/// the 32-bit counter as negative, so the chunk must stay below 2^24.
+const CHUNK: u64 = 1 << 23;
+
 /// The Windows x64 host's 32-bit compatibility-mode code selector, used for native execution of
 /// x86 translations. Unrelated to the guest-visible selectors in `Vcpu::set_code_selectors`.
 const HOST_CS32: u16 = 0x23;
@@ -52,6 +56,14 @@ pub struct Engine {
     /// Bumped by every change that may invalidate translations.
     code_gen: AtomicU64,
     caps: crate::host::HostCaps,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for (&addr, _) in self.maps.get_mut().unwrap().iter() {
+            let _ = memory::unmap(addr);
+        }
+    }
 }
 
 impl Engine {
@@ -179,7 +191,7 @@ const STUB_AREA: u64 = 64 << 10;
 /// A virtual CPU. Not `Send` across a `run`: a vCPU runs on the thread that calls `run`.
 pub struct Vcpu {
     engine: Arc<Engine>,
-    region: LowRegion,
+    region: Arc<LowRegion>,
     ctx: *mut Context,
     stubs: Stubs,
     ibl: [u64; 2],
@@ -192,8 +204,48 @@ pub struct Vcpu {
     /// Code selectors that mean x86 and x64 for far transfers (Windows: 0x23 / 0x33).
     code_selectors: (u16, u16),
     seen_gen: u64,
+    policy: Policy,
+    /// Total instruction budget beyond the current chunk (`None` = unlimited).
+    budget: Option<u64>,
+    /// After an `Exit::Hook`, the next run starts with this instruction without its hook.
+    hook_skip: Option<(u64, Mode)>,
+    hooks: BTreeMap<u64, (u64, u64)>,
+    next_hook: u64,
+    stoppable: bool,
     pub stats: Stats,
 }
+
+#[derive(Clone, Copy)]
+struct Temp {
+    skip_hook: bool,
+    max_insns: usize,
+}
+
+/// Identifies an execution hook (see `Vcpu::add_exec_hook`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HookId(u64);
+
+/// Requests a stop of a vCPU from any thread. A running vCPU notices it at its next block entry
+/// when it is in controlled mode (`Vcpu::set_stoppable(true)`, or a budget is set); otherwise at its
+/// next return to the dispatcher.
+#[derive(Clone)]
+pub struct StopHandle {
+    region: Arc<LowRegion>,
+    flag: u64,
+}
+
+// SAFETY: the flag is an aligned u64 in memory kept alive by `region`, only accessed atomically.
+unsafe impl Send for StopHandle {}
+unsafe impl Sync for StopHandle {}
+
+impl StopHandle {
+    pub fn stop(&self) {
+        let _ = &self.region;
+        // SAFETY: see above.
+        unsafe { (*(self.flag as *const AtomicU64)).store(1, Ordering::Release) };
+    }
+}
+
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Stats {
@@ -231,7 +283,7 @@ impl Vcpu {
         c.exit_from_handler = stubs.exit_from_handler;
         Ok(Vcpu {
             engine: engine.clone(),
-            region,
+            region: Arc::new(region),
             ctx,
             stubs,
             ibl,
@@ -243,6 +295,12 @@ impl Vcpu {
             mode: Mode::X64,
             code_selectors: (0x23, 0x33),
             seen_gen: engine.code_gen.load(Ordering::Acquire),
+            policy: Policy::default(),
+            budget: None,
+            hook_skip: None,
+            hooks: BTreeMap::new(),
+            next_hook: 1,
+            stoppable: false,
             stats: Stats::default(),
         })
     }
@@ -323,6 +381,75 @@ impl Vcpu {
         };
     }
 
+    fn stop_flag(&self) -> &AtomicU64 {
+        // SAFETY: `stop` is an aligned u64 inside the context block.
+        unsafe { &*(core::ptr::addr_of!((*self.ctx).stop) as *const AtomicU64) }
+    }
+
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle { region: self.region.clone(), flag: core::ptr::addr_of!(self.ctx().stop) as u64 }
+    }
+
+    fn set_policy(&mut self, f: impl FnOnce(&mut Policy)) {
+        let mut p = self.policy.clone();
+        f(&mut p);
+        p.counted = self.budget.is_some() || self.stoppable;
+        if p != self.policy {
+            self.policy = p;
+            self.flush();
+        }
+    }
+
+    /// Limit the next runs to exactly `n` more guest instructions (`None`: unlimited, the fast mode
+    /// without per-block checks). Exhaustion returns `Exit::BudgetExhausted`.
+    pub fn set_budget(&mut self, n: Option<u64>) {
+        self.budget = n;
+        self.ctx_mut().remaining = 0;
+        self.set_policy(|_| {});
+    }
+
+    /// Instructions left in the budget, if one is set.
+    pub fn budget_left(&self) -> Option<u64> {
+        self.budget
+    }
+
+    /// Poll for `StopHandle::stop` at every block entry (a few instructions per block).
+    pub fn set_stoppable(&mut self, on: bool) {
+        self.stoppable = on;
+        self.set_policy(|_| {});
+    }
+
+    /// Exit with `Exit::Hook` before executing any instruction in `[start, end)`.
+    pub fn add_exec_hook(&mut self, start: u64, end: u64) -> HookId {
+        let id = self.next_hook;
+        self.next_hook += 1;
+        self.hooks.insert(id, (start, end));
+        let ranges: Vec<_> = self.hooks.values().copied().collect();
+        self.set_policy(|p| p.hooks = ranges);
+        HookId(id)
+    }
+
+    pub fn remove_exec_hook(&mut self, id: HookId) {
+        self.hooks.remove(&id.0);
+        let ranges: Vec<_> = self.hooks.values().copied().collect();
+        self.set_policy(|p| p.hooks = ranges);
+    }
+
+    /// Exit with `Exit::Hook` before every instruction (slow).
+    pub fn set_global_exec_hook(&mut self, on: bool) {
+        self.set_policy(|p| p.global_hook = on);
+    }
+
+    /// Make `insn` exit with `Exit::Trap` instead of executing natively.
+    pub fn set_trap(&mut self, insn: TrapInsn, on: bool) {
+        self.set_policy(|p| {
+            p.traps.retain(|&t| t != insn);
+            if on {
+                p.traps.push(insn);
+            }
+        });
+    }
+
     /// Drop every translation.
     pub fn flush(&mut self) {
         self.blocks.clear();
@@ -340,6 +467,12 @@ impl Vcpu {
         if let Some(&b) = self.by_guest.get(&(pc, mode)) {
             return Ok(self.blocks[b].host);
         }
+        self.translate_block(pc, mode, None)
+    }
+
+    /// Translate a block. `temp` blocks (a hook-skipping block, or a budget tail limited to
+    /// `max_insns`) run once: they are not entered in the lookup or IBL tables.
+    fn translate_block(&mut self, pc: u64, mode: Mode, temp: Option<Temp>) -> Result<u64, Exit> {
         let mut retried = false;
         loop {
             let engine = self.engine.clone();
@@ -352,6 +485,9 @@ impl Vcpu {
                 cache_hi: self.cache.hi,
                 executable: &exec,
                 first_site: self.sites.len(),
+                policy: &self.policy,
+                skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
+                max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
             };
             let host_ip = (self.cache.next + 15) & !15;
             let out = translate::translate(&env, pc, mode, host_ip)?;
@@ -367,26 +503,47 @@ impl Vcpu {
             // SAFETY: freshly allocated cache memory.
             unsafe { core::ptr::copy_nonoverlapping(out.code.as_ptr(), host as *mut u8, out.code.len()) };
             memory::flush_icache(host, out.code.len());
+            let n = out.guest_pcs.len();
             for mut s in out.sites {
                 if s.patch != 0 {
                     s.patch += host;
                 }
+                if let SiteKind::Budget { n: bn, .. } = &mut s.kind {
+                    *bn = n;
+                }
                 self.sites.push(s);
             }
             let id = self.blocks.len();
-            self.blocks.push(Block { guest_pc: pc, mode, host, size: out.code.len() as u32, offsets: out.offsets, metas: out.metas });
-            self.by_guest.insert((pc, mode), id);
-            self.by_host.insert(host, id);
-            // IBL entry: (-guest_pc, host) at the low 16 bits of the guest pc.
-            let e = self.ibl[mode as usize] + (pc & 0xFFFF) * 16;
-            unsafe {
-                *(e as *mut u64) = pc.wrapping_neg();
-                *((e + 8) as *mut u64) = host;
-            }
             self.stats.blocks_translated += 1;
-            self.stats.guest_insns_translated += out.guest_insns as u64;
+            self.stats.guest_insns_translated += out.guest_pcs.len() as u64;
+            self.blocks.push(Block {
+                guest_pc: pc,
+                mode,
+                host,
+                size: out.code.len() as u32,
+                offsets: out.offsets,
+                metas: out.metas,
+                guest_pcs: out.guest_pcs,
+                counted: out.counted,
+            });
+            self.by_host.insert(host, id);
+            if temp.is_none() {
+                self.by_guest.insert((pc, mode), id);
+                // IBL entry: (-guest_pc, host) at the low 16 bits of the guest pc.
+                let e = self.ibl[mode as usize] + (pc & 0xFFFF) * 16;
+                unsafe {
+                    *(e as *mut u64) = pc.wrapping_neg();
+                    *((e + 8) as *mut u64) = host;
+                }
+            }
             return Ok(host);
         }
+    }
+
+    fn block_at_host(&self, host_pc: u64) -> Option<&Block> {
+        let (_, &b) = self.by_host.range(..=host_pc).next_back()?;
+        let blk = &self.blocks[b];
+        (host_pc < blk.host + u64::from(blk.size)).then_some(blk)
     }
 
     fn patch(&mut self, site: usize, target_host: u64) {
@@ -401,15 +558,70 @@ impl Vcpu {
 
     /// Run until the guest needs the embedder.
     pub fn run(&mut self) -> Exit {
+        let exit = self.run_inner();
+        // Unspent budget of the current chunk goes back to the total.
+        let chunk = self.chunk();
+        if let Some(left) = self.budget.as_mut() {
+            *left += chunk.max(0) as u64;
+            self.ctx_mut().remaining = 0;
+        }
+        exit
+    }
+
+    fn chunk(&self) -> i32 {
+        self.ctx().remaining as u32 as i32
+    }
+
+    fn set_chunk(&mut self, v: i32) {
+        self.ctx_mut().remaining = u64::from(v as u32);
+    }
+
+    /// Move budget from the total into the per-block chunk counter. Without a budget (stoppable
+    /// mode only) the chunk is simply kept large.
+    fn refill(&mut self) {
+        match self.budget.as_mut() {
+            Some(left) => {
+                let take = (*left).min(CHUNK);
+                *left -= take;
+                let c = self.chunk() + take as i32;
+                self.set_chunk(c);
+            }
+            None => self.set_chunk(CHUNK as i32),
+        }
+    }
+
+    /// Give back budget charged for instructions that did not retire.
+    fn refund(&mut self, n: usize) {
+        if self.budget.is_some() {
+            let c = self.chunk() + n as i32;
+            self.set_chunk(c);
+        }
+    }
+
+    fn run_inner(&mut self) -> Exit {
+        self.refill();
+        let mut temp: Option<Temp> = None;
         loop {
             let gen = self.engine.code_gen.load(Ordering::Acquire);
             if gen != self.seen_gen {
                 self.flush();
                 self.seen_gen = gen;
             }
+            if self.stop_flag().swap(0, Ordering::AcqRel) != 0 {
+                return Exit::Stopped;
+            }
             let pc = self.state().rip;
             let mode = self.mode;
-            let host = match self.lookup_or_translate(pc, mode) {
+            if let Some(skip) = self.hook_skip.take() {
+                if skip == (pc, mode) {
+                    temp = Some(Temp { skip_hook: true, max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns) });
+                }
+            }
+            let host = match temp.take() {
+                Some(t) => self.translate_block(pc, mode, Some(t)),
+                None => self.lookup_or_translate(pc, mode),
+            };
+            let host = match host {
                 Ok(h) => h,
                 Err(e) => return self.deliver(e),
             };
@@ -438,9 +650,12 @@ impl Vcpu {
                     let site_mode = self.sites[site].mode;
                     self.state_mut().rip = target;
                     // Link only if the target can be translated; otherwise the next loop iteration
-                    // reports the exit at `target`.
+                    // reports the exit at `target`. A flush while translating invalidates `site`.
+                    let flushes = self.stats.cache_flushes;
                     if let Ok(h) = self.lookup_or_translate(target, site_mode) {
-                        self.patch(site, h);
+                        if self.stats.cache_flushes == flushes {
+                            self.patch(site, h);
+                        }
                     }
                 }
                 reason::IBL_MISS => {
@@ -451,14 +666,46 @@ impl Vcpu {
                 reason::SITE => match self.sites[site].kind {
                     SiteKind::Exit { exit, resume } => {
                         self.state_mut().rip = resume;
+                        match exit {
+                            // The instruction did not execute.
+                            Exit::Unsupported { .. } => self.refund(1),
+                            Exit::Hook { pc } => self.hook_skip = Some((pc, self.mode)),
+                            _ => {}
+                        }
                         return self.deliver(exit);
                     }
                     SiteKind::Far { ins } => {
                         self.state_mut().rip = ins.ip();
                         if let Err(fault) = self.far_transfer(&ins) {
+                            self.refund(1);
                             return self.deliver(Exit::Fault { pc: ins.ip(), fault });
                         }
                         self.stats.far_transfers += 1;
+                    }
+                    SiteKind::Stop { pc } => {
+                        self.state_mut().rip = pc;
+                        self.stop_flag().store(0, Ordering::Release);
+                        return Exit::Stopped;
+                    }
+                    SiteKind::Budget { pc, n: need } => {
+                        // The check already refunded this block's charge.
+                        self.state_mut().rip = pc;
+                        if self.budget.is_none() {
+                            self.refill();
+                            continue;
+                        }
+                        let left = self.budget.unwrap_or(0) + self.chunk().max(0) as u64;
+                        if left == 0 {
+                            return Exit::BudgetExhausted;
+                        }
+                        // Pool everything into the chunk; a block that doesn't fit gets a tail
+                        // translation limited to exactly what is left.
+                        self.budget = Some(left);
+                        self.set_chunk(0);
+                        self.refill();
+                        if (left as usize) < need {
+                            temp = Some(Temp { skip_hook: false, max_insns: left as usize });
+                        }
                     }
                     SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
                 },
@@ -607,10 +854,7 @@ impl Vcpu {
         let c = self.ctx();
         let host_pc = c.fault_host_pc;
         let (code, access, addr) = (c.fault_code as u32, c.fault_access, c.fault_addr);
-        let meta = self.by_host.range(..=host_pc).next_back().and_then(|(_, &b)| {
-            let blk = &self.blocks[b];
-            (host_pc < blk.host + u64::from(blk.size)).then(|| blk.meta_at(host_pc)).flatten()
-        });
+        let meta = self.block_at_host(host_pc).and_then(|b| b.meta_at(host_pc));
         let Some(meta) = meta.filter(|m| m.guest_pc != 0) else {
             panic!("umi: host fault {code:#x} at {host_pc:#x} outside any guest instruction");
         };
@@ -618,6 +862,14 @@ impl Vcpu {
             if meta.restore & (1 << slot) != 0 {
                 let v = self.ctx().spill[slot];
                 self.state_mut().gpr[r] = v;
+            }
+        }
+        // Budget: instructions from the faulting one on did not retire.
+        if let Some(blk) = self.block_at_host(host_pc) {
+            if blk.counted {
+                let idx = blk.guest_pcs.iter().position(|&p| p == meta.guest_pc).unwrap_or(0);
+                let n = blk.guest_pcs.len() - idx;
+                self.refund(n);
             }
         }
         if meta.seg != translate::NO_SEG {

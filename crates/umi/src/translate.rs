@@ -10,7 +10,7 @@
 //!   data:   guest return addresses pushed by translated calls
 
 use crate::context::*;
-use crate::state::{Access, Exit, Fault, Mode};
+use crate::state::{Access, Exit, Fault, Mode, TrapInsn};
 use iced_x86::code_asm::*;
 use iced_x86::{
     BlockEncoderOptions, Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemoryOperand, MemorySize, Mnemonic,
@@ -44,6 +44,11 @@ pub enum SiteKind {
     Exit { exit: Exit, resume: u64 },
     /// A far transfer (far jmp/call, retf, iret), emulated by the dispatcher.
     Far { ins: Instruction },
+    /// Block-entry budget check failed: the block at `pc` needs `n` more instructions than remain.
+    /// Nothing of the block has executed.
+    Budget { pc: u64, n: usize },
+    /// Block-entry stop poll saw a stop request. Nothing of the block has executed.
+    Stop { pc: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +70,10 @@ pub struct Block {
     /// Host offset of each emitted instruction; parallel to `metas`.
     pub offsets: Vec<u32>,
     pub metas: Vec<Meta>,
+    /// Guest instructions of the block in order (what a counted block charges at entry).
+    pub guest_pcs: Vec<u64>,
+    /// Whether the block charges the instruction budget at entry.
+    pub counted: bool,
 }
 
 impl Block {
@@ -88,7 +97,34 @@ pub struct Env<'a> {
     pub executable: &'a dyn Fn(u64, u64) -> bool,
     /// Index the next new site will get.
     pub first_site: usize,
+    pub policy: &'a Policy,
+    /// Translate the block at this PC without its execution hook (the hook already fired).
+    pub skip_hook_at: Option<u64>,
+    /// Instruction limit for this block (MAX_BLOCK_INSNS, or less for a budget tail).
+    pub max_insns: usize,
 }
+
+/// Translation policy: what the vCPU wants instrumented. A change flushes the cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// Emit budget and stop checks at every block entry.
+    pub counted: bool,
+    /// Exit before every instruction.
+    pub global_hook: bool,
+    /// Exit before instructions in these [start, end) ranges.
+    pub hooks: Vec<(u64, u64)>,
+    /// Instructions that exit instead of executing natively.
+    pub traps: Vec<TrapInsn>,
+}
+
+impl Policy {
+    pub fn hooked(&self, pc: u64) -> bool {
+        self.global_hook || self.hooks.iter().any(|&(s, e)| pc >= s && pc < e)
+    }
+}
+
+const SUB_MARK: i32 = -0x5EAD_0001;
+const ADD_MARK: i32 = 0x5EAD_0002;
 
 pub struct Output {
     pub code: Vec<u8>,
@@ -96,9 +132,11 @@ pub struct Output {
     pub metas: Vec<Meta>,
     /// New sites, with `patch` as an offset into `code` (rebased by the caller).
     pub sites: Vec<Site>,
-    pub guest_insns: usize,
+    pub guest_pcs: Vec<u64>,
+    pub counted: bool,
 }
 
+const R_RCX: u8 = 1 << SPILL_RCX;
 const R_RDX: u8 = 1 << SPILL_RDX;
 const R_ALL: u8 = (1 << SPILL_RAX) | (1 << SPILL_RCX) | (1 << SPILL_RDX);
 
@@ -424,27 +462,100 @@ impl<'a> Em<'a> {
         }
         m.set_memory_base(if x64 { GPR64[s] } else { GPR32[s] });
         m.set_segment_prefix(Register::None);
-        if base == Register::None || (ins.memory_displ_size() == 0 && ins.memory_displacement64() != 0) {
-            m.set_memory_displ_size(if x64 { 8 } else { 4 });
+        // `pop m` computes its address after incrementing RSP; S was built from the old RSP.
+        let mut disp = ins.memory_displacement64();
+        if ins.mnemonic() == Mnemonic::Pop && matches!(base, Register::RSP | Register::ESP) {
+            disp = disp.wrapping_add(ins.memory_size().size() as u64);
+            if !x64 {
+                disp &= 0xFFFF_FFFF;
+            }
         }
+        m.set_memory_displacement64(disp);
+        // An explicit 32-bit displacement keeps the encoder from needing the original form.
+        m.set_memory_displ_size(if x64 { 8 } else { 4 });
         let seg = s as u8;
         self.op(pc, 0, |a| if x64 { a.mov(spill, ASM64[s]).unwrap() } else { a.mov(spill, ASM32[s]).unwrap() });
         self.op_seg(pc, seg, |a| {
             if x64 {
                 a.mov(ASM64[s], segbase).unwrap();
                 if let Some(b) = base_idx {
-                    a.lea(ASM64[s], qword_ptr(ASM64[s] + ASM64[b])).unwrap();
+                    a.lea(ASM64[s], qword_ptr(ASM64[b] + ASM64[s])).unwrap(); // base first: RSP cannot be an index
                 }
             } else {
                 a.mov(ASM32[s], segbase).unwrap();
                 if let Some(b) = base_idx {
-                    a.lea(ASM32[s], dword_ptr(ASM32[s] + ASM32[b])).unwrap();
+                    a.lea(ASM32[s], dword_ptr(ASM32[b] + ASM32[s])).unwrap(); // base first: ESP cannot be an index
                 }
             }
         });
         self.op_seg(pc, seg, |a| a.add_instruction(m).unwrap());
         self.op(pc, 0, |a| if x64 { a.mov(ASM64[s], spill).unwrap() } else { a.mov(ASM32[s], spill).unwrap() });
         Ok(())
+    }
+
+    /// Block-entry stop poll and budget charge (flags-free). The charge `N` is a marker patched in
+    /// `finish` once the block's instruction count is known:
+    ///   spill rcx ; rcx = [stop] ; jrcxz go ; -> STOP site
+    ///   go: ecx = [remaining] - N ; [remaining] = ecx ; ecx = sign byte ; jrcxz ok ;
+    ///       [remaining] += N ; -> BUDGET site
+    ///   ok: reload rcx
+    fn entry_check(&mut self, pc: u64) {
+        let x64 = self.x64();
+        let ctx = self.env.ctx;
+        let spill = self.slot(SPILL_RCX);
+        let stop = self.word(ctx + OFF_STOP);
+        let rem = (ctx + OFF_REMAINING) as u32;
+        let stop_id = self.alloc_site();
+        self.exits.push((SiteKind::Stop { pc }, stop_id));
+        let budget_id = self.alloc_site();
+        self.exits.push((SiteKind::Budget { pc, n: 0 }, budget_id)); // n filled in by the vCPU
+        let (mode, exit_stub) = (self.mode, self.env.exit_stub);
+        self.op(pc, 0, |a| if x64 { a.mov(spill, rcx).unwrap() } else { a.mov(spill, ecx).unwrap() });
+        self.op(pc, R_RCX, |a| {
+            let mut go = a.create_label();
+            let mut ok = a.create_label();
+            if x64 {
+                a.mov(rcx, stop).unwrap();
+                a.jrcxz(go).unwrap();
+                a.mov(rcx, spill).unwrap();
+            } else {
+                a.mov(ecx, stop).unwrap();
+                a.jecxz(go).unwrap();
+                a.mov(ecx, spill).unwrap();
+            }
+            Self::emit_exit(a, mode, ctx, exit_stub, reason::SITE | ((stop_id as u64) << 8));
+            a.set_label(&mut go).unwrap();
+            a.mov(ecx, dword_ptr(rem)).unwrap();
+            if x64 {
+                a.lea(ecx, ptr(rcx + SUB_MARK)).unwrap();
+            } else {
+                a.lea(ecx, ptr(ecx + SUB_MARK)).unwrap();
+            }
+            a.mov(dword_ptr(rem), ecx).unwrap();
+            a.movzx(ecx, byte_ptr(rem + 3)).unwrap();
+            if x64 {
+                a.jrcxz(ok).unwrap();
+            } else {
+                a.jecxz(ok).unwrap();
+            }
+            a.mov(ecx, dword_ptr(rem)).unwrap();
+            if x64 {
+                a.lea(ecx, ptr(rcx + ADD_MARK)).unwrap();
+                a.mov(dword_ptr(rem), ecx).unwrap();
+                a.mov(rcx, spill).unwrap();
+            } else {
+                a.lea(ecx, ptr(ecx + ADD_MARK)).unwrap();
+                a.mov(dword_ptr(rem), ecx).unwrap();
+                a.mov(ecx, spill).unwrap();
+            }
+            Self::emit_exit(a, mode, ctx, exit_stub, reason::SITE | ((budget_id as u64) << 8));
+            a.set_label(&mut ok).unwrap();
+            if x64 {
+                a.mov(rcx, spill).unwrap();
+            } else {
+                a.mov(ecx, spill).unwrap();
+            }
+        });
     }
 
     /// Push the guest return address (from a constant next to the block). Flags-free.
@@ -562,12 +673,27 @@ fn is_far(ins: &Instruction) -> bool {
 /// (fetch fault, invalid opcode) returns that exit instead of a translation.
 pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output, Exit> {
     let mut em = Em::new(env, mode);
+    let policy = env.policy;
+    // A hooked block start: the block is just the hook exit.
+    if policy.hooked(pc) && env.skip_hook_at != Some(pc) {
+        em.exit_site(pc, Exit::Hook { pc }, pc);
+        return finish(em, host_ip, pc, Vec::new(), false);
+    }
+    if policy.counted {
+        em.entry_check(pc);
+    }
     let mut ip = pc;
     let mut count = 0;
+    let mut guest_pcs = Vec::new();
     // Where the block falls through to if it ends without a branch.
     let mut fallthrough: Option<u64> = None;
 
-    while count < MAX_BLOCK_INSNS {
+    while count < env.max_insns {
+        // A hooked instruction starts its own block.
+        if count > 0 && policy.hooked(ip) {
+            fallthrough = Some(ip);
+            break;
+        }
         // Fetch: decode from executable guest memory only; an instruction may cross into the next
         // page only if that page is executable too.
         let page_end = (ip & !(PAGE - 1)) + PAGE;
@@ -598,6 +724,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
         let next = ins.next_ip();
         count += 1;
+        guest_pcs.push(ip);
 
         if let Some(reason) = unsupported_reason(&ins) {
             em.exit_site(ip, Exit::Unsupported { pc: ip, reason }, ip);
@@ -617,6 +744,17 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
 
         use Mnemonic::*;
+        let trapped = match ins.mnemonic() {
+            Cpuid => Some(TrapInsn::Cpuid),
+            Rdtsc => Some(TrapInsn::Rdtsc),
+            Rdtscp => Some(TrapInsn::Rdtscp),
+            Xgetbv => Some(TrapInsn::Xgetbv),
+            _ => None,
+        };
+        if let Some(t) = trapped.filter(|t| policy.traps.contains(t)) {
+            em.exit_site(ip, Exit::Trap { insn: t, pc: ip, next }, next);
+            break;
+        }
         let trap = |vector: u8| Exit::Interrupt { vector, pc: ip, next };
         let special = match ins.mnemonic() {
             Syscall if mode == Mode::X64 => Some((Exit::Syscall { pc: ip, next }, next)),
@@ -653,7 +791,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                     fallthrough = Some(next); // don't run past the page we validated
                     break;
                 }
-                if count == MAX_BLOCK_INSNS {
+                if count == env.max_insns {
                     fallthrough = Some(next);
                 }
             }
@@ -684,7 +822,11 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                     }
                     em.metas.push(Meta { guest_pc: ip, restore: 0, seg: NO_SEG });
                     em.link(ip, next, None);
-                    em.a.set_label(&mut taken).unwrap();
+                    // A zero-byte anchor for `taken`: the link jump carries its own label.
+                    em.op(ip, 0, |a| {
+                        a.set_label(&mut taken).unwrap();
+                        a.zero_bytes().unwrap();
+                    });
                     em.link(ip, target, None);
                 }
                 break;
@@ -732,10 +874,11 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     if let Some(ft) = fallthrough {
         em.link(ft, ft, None);
     }
-    finish(em, host_ip, count)
+    let counted = policy.counted;
+    finish(em, host_ip, pc, guest_pcs, counted)
 }
 
-fn finish(mut em: Em, host_ip: u64, guest_insns: usize) -> Result<Output, Exit> {
+fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted: bool) -> Result<Output, Exit> {
     let (mode, ctx, exit_stub) = (em.mode, em.env.ctx, em.env.exit_stub);
 
     // Stubs for link sites: the initial target of each patchable link jump.
@@ -760,11 +903,19 @@ fn finish(mut em: Em, host_ip: u64, guest_insns: usize) -> Result<Output, Exit> 
         .assemble_options(host_ip, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
         .map_err(|e| {
             if cfg!(debug_assertions) { eprintln!("umi: block encoding failed: {e}"); }
-            Exit::Unsupported { pc: 0, reason: "block encoding failed" }
+            Exit::Unsupported { pc: block_pc, reason: "block encoding failed" }
         })?;
     let mut code = res.inner.code_buffer.clone();
     let offsets = res.inner.new_instruction_offsets.clone();
     debug_assert_eq!(offsets.len(), em.metas.len());
+    if counted {
+        // Patch the budget charge markers with the block's instruction count.
+        let n = guest_pcs.len() as i32;
+        for (mark, val) in [(SUB_MARK, -n), (ADD_MARK, n)] {
+            let pos = code.windows(4).position(|w| w == mark.to_le_bytes()).expect("budget marker");
+            code[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
+        }
+    }
 
     let mut sites: Vec<(usize, Site)> = Vec::new();
     for (at, stub, kind, id) in &links {
@@ -781,5 +932,5 @@ fn finish(mut em: Em, host_ip: u64, guest_insns: usize) -> Result<Output, Exit> 
     }
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
-    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_insns })
+    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted })
 }

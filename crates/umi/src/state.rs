@@ -123,12 +123,37 @@ pub enum Exit {
     Fault { pc: u64, fault: Fault },
     /// The translator cannot handle this instruction yet. State is as before the instruction.
     Unsupported { pc: u64, reason: &'static str },
+    /// An execution hook fired before the instruction at `pc` (`rip == pc`). The next `run`
+    /// executes that instruction without firing the hook again, unless `rip` was changed.
+    Hook { pc: u64 },
+    /// A trapped instruction (see `Vcpu::set_trap`). The embedder emulates it; `rip == next`.
+    Trap { insn: TrapInsn, pc: u64, next: u64 },
+    /// The instruction budget ran out exactly; `rip` is the next instruction to execute.
+    BudgetExhausted,
+    /// A `StopHandle` requested a stop; `rip` is the next instruction to execute.
+    Stopped,
+}
+
+/// Instructions that can be trapped instead of executing natively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrapInsn {
+    Cpuid,
+    Rdtsc,
+    Rdtscp,
+    Xgetbv,
 }
 
 impl Exit {
-    pub fn pc(&self) -> u64 {
+    /// The guest instruction the exit is about, if any.
+    pub fn pc(&self) -> Option<u64> {
         match *self {
-            Exit::Syscall { pc, .. } | Exit::Interrupt { pc, .. } | Exit::Fault { pc, .. } | Exit::Unsupported { pc, .. } => pc,
+            Exit::Syscall { pc, .. }
+            | Exit::Interrupt { pc, .. }
+            | Exit::Fault { pc, .. }
+            | Exit::Unsupported { pc, .. }
+            | Exit::Hook { pc }
+            | Exit::Trap { pc, .. } => Some(pc),
+            Exit::BudgetExhausted | Exit::Stopped => None,
         }
     }
 }

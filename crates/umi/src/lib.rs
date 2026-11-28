@@ -22,5 +22,5 @@ mod state;
 mod stubs;
 mod translate;
 
-pub use engine::{Engine, Error, Stats, Vcpu};
-pub use state::{reg, Access, CpuState, Exit, Fault, Mode, Prot};
+pub use engine::{Engine, Error, HookId, Stats, StopHandle, Vcpu};
+pub use state::{reg, Access, CpuState, Exit, Fault, Mode, Prot, TrapInsn};

@@ -45,6 +45,10 @@ pub struct Context {
     pub guest_stack_bounds: [u64; 3],
     pub host_stack_bounds: [u64; 3],
     pub spill: [u64; 8],
+    /// Nonzero: stop at the next block entry (written by `StopHandle` from any thread).
+    pub stop: u64,
+    /// Instruction budget left in the current chunk (low dword, signed; counted blocks only).
+    pub remaining: u64,
     pub xsave: Xsave,
 }
 
@@ -64,6 +68,8 @@ pub const OFF_FAR_PTR: u64 = offset_of!(Context, far_ptr) as u64;
 pub const OFF_GUEST_STACK_BOUNDS: u64 = offset_of!(Context, guest_stack_bounds) as u64;
 pub const OFF_HOST_STACK_BOUNDS: u64 = offset_of!(Context, host_stack_bounds) as u64;
 pub const OFF_SPILL: u64 = offset_of!(Context, spill) as u64;
+pub const OFF_STOP: u64 = offset_of!(Context, stop) as u64;
+pub const OFF_REMAINING: u64 = offset_of!(Context, remaining) as u64;
 pub const OFF_XSAVE: u64 = offset_of!(Context, xsave) as u64;
 
 const _: () = assert!(OFF_XSAVE.is_multiple_of(64));
