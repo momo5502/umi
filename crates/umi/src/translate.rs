@@ -67,6 +67,9 @@ pub struct Block {
     pub guest_pc: u64,
     #[allow(dead_code)]
     pub mode: Mode,
+    /// Where the block's code starts (its IBL prologue); offsets are relative to this.
+    pub start: u64,
+    /// The normal entry (links, dispatcher).
     pub host: u64,
     pub size: u32,
     /// Host offset of each emitted instruction; parallel to `metas`.
@@ -81,7 +84,7 @@ pub struct Block {
 impl Block {
     /// Recovery metadata for a host PC inside this block.
     pub fn meta_at(&self, host_pc: u64) -> Option<Meta> {
-        let off = host_pc.checked_sub(self.host)? as u32;
+        let off = host_pc.checked_sub(self.start)? as u32;
         let i = self.offsets.partition_point(|&o| o <= off).checked_sub(1)?;
         Some(self.metas[i])
     }
@@ -139,22 +142,13 @@ pub struct Output {
     pub sites: Vec<Site>,
     pub guest_pcs: Vec<u64>,
     pub counted: bool,
+    /// Offset of the normal entry (after the IBL check prologue at offset 0).
+    pub entry_offset: u32,
 }
 
 const R_RCX: u8 = 1 << SPILL_RCX;
-const R_RDX: u8 = 1 << SPILL_RDX;
-const R_ALL: u8 = (1 << SPILL_RAX) | (1 << SPILL_RCX) | (1 << SPILL_RDX);
-
-/// Scratch registers for rewritten sequences, by mode.
-#[derive(Clone, Copy)]
-struct Regs {
-    a: AsmRegister64,
-    c: AsmRegister64,
-    d: AsmRegister64,
-    a32: AsmRegister32,
-    c32: AsmRegister32,
-    d32: AsmRegister32,
-}
+/// RAX and RCX hold scratch values (the IBL's registers): a fault restores both.
+const R_AC: u8 = (1 << SPILL_RAX) | (1 << SPILL_RCX);
 
 struct Em<'a> {
     a: CodeAssembler,
@@ -167,6 +161,8 @@ struct Em<'a> {
     next_site: usize,
     /// Constants: (label, value).
     consts: Vec<(CodeLabel, u64)>,
+    /// The block's normal entry, after the IBL prologue.
+    entry: Option<CodeLabel>,
 }
 
 impl<'a> Em<'a> {
@@ -180,6 +176,7 @@ impl<'a> Em<'a> {
             exits: Vec::new(),
             next_site: env.first_site,
             consts: Vec::new(),
+            entry: None,
         }
     }
 
@@ -233,10 +230,6 @@ impl<'a> Em<'a> {
         }
     }
 
-    fn regs(&self) -> Regs {
-        Regs { a: rax, c: rcx, d: rdx, a32: eax, c32: ecx, d32: edx }
-    }
-
     /// A patchable rel32 jump (E9, or 0F 8x for a condition) to a new link site.
     fn link(&mut self, pc: u64, target: u64, cc: Option<u8>) {
         let mut at = self.a.create_label();
@@ -275,83 +268,94 @@ impl<'a> Em<'a> {
         l
     }
 
-    fn spill3(&mut self, pc: u64) {
-        let (sa, sc, sd) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX), self.slot(SPILL_RDX));
-        let r = self.regs();
+    fn spill2(&mut self, pc: u64) {
+        let (sa, sc) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX));
         let x64 = self.x64();
         self.op(pc, 0, |a| {
             if x64 {
-                a.mov(sa, r.a).unwrap();
-                a.mov(sc, r.c).unwrap();
-                a.mov(sd, r.d).unwrap();
+                a.mov(sa, rax).unwrap();
+                a.mov(sc, rcx).unwrap();
             } else {
-                a.mov(sa, r.a32).unwrap();
-                a.mov(sc, r.c32).unwrap();
-                a.mov(sd, r.d32).unwrap();
+                a.mov(sa, eax).unwrap();
+                a.mov(sc, ecx).unwrap();
             }
         });
     }
 
-    /// Flags-free IBL on a target in (R/E)DX. RAX/RCX/RDX are spilled; both paths restore them.
+    /// Indirect branch to the guest target in (R/E)CX, with RAX/RCX spilled: jump through the
+    /// table entry for the low 16 bits of the target. Every entry points at the IBL prologue of
+    /// some block (which checks that it is the right one) or at the miss stub. Flags-free.
     fn ibl_tail(&mut self, pc: u64) {
         let table = self.env.ibl_table as i32;
-        let (sa, sc, sd, sj) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX), self.slot(SPILL_RDX), self.slot(SPILL_JMP));
-        let ibl_target = self.word(self.env.ctx + OFF_IBL_TARGET);
-        let (mode, ctx, exit_stub) = (self.mode, self.env.ctx, self.env.exit_stub);
-        let r = self.regs();
-        self.op(pc, R_ALL, |a| {
-            let mut hit = a.create_label();
-            // Entry for the low 16 bits of the target: 16 bytes of (-guest_pc, host).
-            a.movzx(r.a32, dx).unwrap();
-            if mode == Mode::X64 {
-                a.lea(r.a, qword_ptr(r.a + r.a)).unwrap();
-                a.lea(r.a, qword_ptr(r.a * 8 + table)).unwrap();
-                a.mov(r.c, qword_ptr(r.a)).unwrap();
-                a.lea(r.c, qword_ptr(r.c + r.d)).unwrap();
-                a.jrcxz(hit).unwrap();
-                a.mov(ibl_target, r.d).unwrap();
-                a.mov(r.a, sa).unwrap();
-                a.mov(r.c, sc).unwrap();
-                a.mov(r.d, sd).unwrap();
+        let x64 = self.x64();
+        self.op(pc, R_AC, |a| {
+            a.movzx(eax, cx).unwrap();
+            if x64 {
+                a.jmp(qword_ptr(rax * 8 + table)).unwrap();
             } else {
-                a.lea(r.a32, dword_ptr(r.a32 + r.a32)).unwrap();
-                a.lea(r.a32, dword_ptr(r.a32 * 8 + table)).unwrap();
-                a.mov(r.c32, dword_ptr(r.a32)).unwrap();
-                a.lea(r.c32, dword_ptr(r.c32 + r.d32)).unwrap();
-                a.jecxz(hit).unwrap();
-                a.mov(ibl_target, r.d32).unwrap();
-                a.mov(dword_ptr((ctx + OFF_IBL_TARGET) as u32 + 4), 0).unwrap();
-                a.mov(r.a32, sa).unwrap();
-                a.mov(r.c32, sc).unwrap();
-                a.mov(r.d32, sd).unwrap();
+                a.jmp(dword_ptr(eax * 8 + table)).unwrap();
             }
-            Self::emit_exit(a, mode, ctx, exit_stub, reason::IBL_MISS);
-            a.set_label(&mut hit).unwrap();
-            if mode == Mode::X64 {
-                a.mov(r.a, qword_ptr(r.a + 8)).unwrap();
-                a.mov(sj, r.a).unwrap();
-                a.mov(r.a, sa).unwrap();
-                a.mov(r.c, sc).unwrap();
-                a.mov(r.d, sd).unwrap();
-            } else {
-                a.mov(r.a32, dword_ptr(r.a32 + 8)).unwrap();
-                a.mov(sj, r.a32).unwrap();
-                a.mov(r.a32, sa).unwrap();
-                a.mov(r.c32, sc).unwrap();
-                a.mov(r.d32, sd).unwrap();
-            }
-            a.jmp(sj).unwrap();
         });
     }
 
-    /// `mov (r/e)dx, <op0>` for indirect jmp/call targets. A faulting load leaves RDX unmodified, so
+    /// The IBL prologue at the start of every block (target in RCX, RAX/RCX spilled): continue
+    /// into the block if the target is this block's guest PC, else leave as an IBL miss.
+    fn ibl_entry(&mut self, pc: u64) -> CodeLabel {
+        let (sa, sc) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX));
+        let ibl_target = self.word(self.env.ctx + OFF_IBL_TARGET);
+        let (mode, ctx, exit_stub) = (self.mode, self.env.ctx, self.env.exit_stub);
+        let mut entry = self.a.create_label();
+        self.op(0, 0, |a| {
+            let mut ok = a.create_label();
+            if mode == Mode::X64 && pc < 0x8000_0000 {
+                // Low guest code: the PC fits a disp32.
+                a.lea(rcx, qword_ptr(rcx - pc as i32)).unwrap();
+                a.jrcxz(ok).unwrap();
+                a.lea(rcx, qword_ptr(rcx + pc as i32)).unwrap();
+                a.mov(ibl_target, rcx).unwrap();
+                a.mov(rax, sa).unwrap();
+                a.mov(rcx, sc).unwrap();
+            } else if mode == Mode::X64 {
+                a.mov(rax, pc.wrapping_neg()).unwrap();
+                a.lea(rcx, qword_ptr(rcx + rax)).unwrap();
+                a.jrcxz(ok).unwrap();
+                a.mov(rax, pc).unwrap();
+                a.lea(rcx, qword_ptr(rcx + rax)).unwrap();
+                a.mov(ibl_target, rcx).unwrap();
+                a.mov(rax, sa).unwrap();
+                a.mov(rcx, sc).unwrap();
+            } else {
+                a.lea(ecx, dword_ptr(ecx - pc as u32 as i32)).unwrap();
+                a.jecxz(ok).unwrap();
+                a.lea(ecx, dword_ptr(ecx + pc as u32 as i32)).unwrap();
+                a.mov(ibl_target, ecx).unwrap();
+                a.mov(dword_ptr((ctx + OFF_IBL_TARGET) as u32 + 4), 0).unwrap();
+                a.mov(eax, sa).unwrap();
+                a.mov(ecx, sc).unwrap();
+            }
+            Self::emit_exit(a, mode, ctx, exit_stub, reason::IBL_MISS);
+            a.set_label(&mut ok).unwrap();
+            if mode == Mode::X64 {
+                a.mov(rax, sa).unwrap();
+                a.mov(rcx, sc).unwrap();
+            } else {
+                a.mov(eax, sa).unwrap();
+                a.mov(ecx, sc).unwrap();
+            }
+            a.set_label(&mut entry).unwrap();
+            a.zero_bytes().unwrap();
+        });
+        entry
+    }
+
+    /// `mov (r/e)cx, <op0>` for indirect jmp/call targets. A faulting load leaves RCX unmodified, so
     /// the recovery mask is empty.
     fn load_target(&mut self, ins: &Instruction) -> Result<(), &'static str> {
         let pc = ins.ip();
         let (code, dst, sizes): (Code, Register, &[MemorySize]) = if self.x64() {
-            (Code::Mov_r64_rm64, Register::RDX, &[MemorySize::UInt64, MemorySize::QwordOffset])
+            (Code::Mov_r64_rm64, Register::RCX, &[MemorySize::UInt64, MemorySize::QwordOffset])
         } else {
-            (Code::Mov_r32_rm32, Register::EDX, &[MemorySize::UInt32, MemorySize::DwordOffset])
+            (Code::Mov_r32_rm32, Register::ECX, &[MemorySize::UInt32, MemorySize::DwordOffset])
         };
         let i = match ins.op0_kind() {
             OpKind::Register => Instruction::with2(code, dst, ins.op0_register()).map_err(|_| "indirect branch register")?,
@@ -359,8 +363,8 @@ impl<'a> Em<'a> {
                 if !sizes.contains(&ins.memory_size()) {
                     return Err("indirect branch with an unusual operand size");
                 }
-                // lea dx, [offset] ; mov ax, [ctx.seg_base] ; lea dx, [dx + ax] ; mov dx, [dx]
-                // RAX/RCX/RDX are spilled already and the IBL tail restores them.
+                // lea cx, [offset] ; mov ax, [ctx.seg_base] ; lea cx, [cx + ax] ; mov cx, [cx]
+                // RAX/RCX are spilled already.
                 let m = MemoryOperand::new(
                     ins.memory_base(),
                     ins.memory_index(),
@@ -374,15 +378,15 @@ impl<'a> Em<'a> {
                 let segbase = self.word(self.env.ctx + if seg_of(ins) == Register::FS { OFF_FS_BASE } else { OFF_GS_BASE });
                 let x64 = self.x64();
                 self.op(pc, 0, |a| a.add_instruction(lea).unwrap());
-                self.op(pc, R_ALL, |a| {
+                self.op(pc, R_AC, |a| {
                     if x64 {
                         a.mov(rax, segbase).unwrap();
-                        a.lea(rdx, qword_ptr(rdx + rax)).unwrap();
-                        a.mov(rdx, qword_ptr(rdx)).unwrap();
+                        a.lea(rcx, qword_ptr(rcx + rax)).unwrap();
+                        a.mov(rcx, qword_ptr(rcx)).unwrap();
                     } else {
                         a.mov(eax, segbase).unwrap();
-                        a.lea(edx, dword_ptr(edx + eax)).unwrap();
-                        a.mov(edx, dword_ptr(edx)).unwrap();
+                        a.lea(ecx, dword_ptr(ecx + eax)).unwrap();
+                        a.mov(ecx, dword_ptr(ecx)).unwrap();
                     }
                 });
                 return Ok(());
@@ -726,6 +730,8 @@ fn is_far(ins: &Instruction) -> bool {
 /// (fetch fault, invalid opcode) returns that exit instead of a translation.
 pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output, Exit> {
     let mut em = Em::new(env, mode);
+    let entry = em.ibl_entry(pc);
+    em.entry = Some(entry);
     let policy = env.policy;
     // A hooked block start: the block is just the hook exit.
     if policy.hooked(pc) && env.skip_hook_at != Some(pc) {
@@ -910,14 +916,14 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                 break;
             }
             FlowControl::IndirectBranch | FlowControl::IndirectCall => {
-                em.spill3(ip);
+                em.spill2(ip);
                 if let Err(r) = em.load_target(&ins) {
                     em.exit_site(ip, Exit::Unsupported { pc: ip, reason: r }, ip);
                     break;
                 }
                 if ins.flow_control() == FlowControl::IndirectCall {
-                    // A faulting push leaves the target in RDX: restore it.
-                    em.push_return(ip, next, R_RDX);
+                    // A faulting push leaves the target in RCX: restore it.
+                    em.push_return(ip, next, 1 << SPILL_RCX);
                 }
                 em.ibl_tail(ip);
                 break;
@@ -928,12 +934,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                     em.exit_site(ip, Exit::Unsupported { pc: ip, reason: "16-bit near ret" }, ip);
                     break;
                 }
-                em.spill3(ip);
+                em.spill2(ip);
                 let x64 = em.x64();
-                em.op(ip, 0, |a| if x64 { a.pop(rdx).unwrap() } else { a.pop(edx).unwrap() });
+                em.op(ip, 0, |a| if x64 { a.pop(rcx).unwrap() } else { a.pop(ecx).unwrap() });
                 if ins.op_count() == 1 {
                     let n = ins.immediate16() as i32;
-                    em.op(ip, R_RDX, |a| if x64 { a.lea(rsp, qword_ptr(rsp + n)).unwrap() } else { a.lea(esp, dword_ptr(esp + n)).unwrap() });
+                    em.op(ip, 1 << SPILL_RCX, |a| if x64 { a.lea(rsp, qword_ptr(rsp + n)).unwrap() } else { a.lea(esp, dword_ptr(esp + n)).unwrap() });
                 }
                 em.ibl_tail(ip);
                 break;
@@ -1005,5 +1011,24 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     }
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
-    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted })
+    let entry_offset = em.entry.map_or(0, |l| (res.label_ip(&l).unwrap() - host_ip) as u32);
+    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset })
+}
+
+/// The IBL miss stub for `mode` (target in RCX, RAX/RCX spilled): what empty table entries point to.
+pub fn ibl_miss_stub(ctx: u64, exit_stub: u64, mode: Mode) -> CodeAssembler {
+    let mut a = CodeAssembler::new(mode.bitness()).unwrap();
+    let slot = |i: usize| Context::spill_addr(ctx, i);
+    if mode == Mode::X64 {
+        a.mov(qword_ptr(ctx + OFF_IBL_TARGET), rcx).unwrap();
+        a.mov(rax, qword_ptr(slot(SPILL_RAX))).unwrap();
+        a.mov(rcx, qword_ptr(slot(SPILL_RCX))).unwrap();
+    } else {
+        a.mov(dword_ptr((ctx + OFF_IBL_TARGET) as u32), ecx).unwrap();
+        a.mov(dword_ptr((ctx + OFF_IBL_TARGET) as u32 + 4), 0).unwrap();
+        a.mov(eax, dword_ptr(slot(SPILL_RAX) as u32)).unwrap();
+        a.mov(ecx, dword_ptr(slot(SPILL_RCX) as u32)).unwrap();
+    }
+    Em::emit_exit(&mut a, mode, ctx, exit_stub, reason::IBL_MISS);
+    a
 }

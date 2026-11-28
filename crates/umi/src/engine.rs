@@ -265,6 +265,8 @@ pub struct Vcpu {
     ctx: *mut Context,
     stubs: Stubs,
     ibl: [u64; 2],
+    /// IBL miss stubs per mode; empty table entries point here.
+    ibl_miss: [u64; 2],
     /// Code caches: [0] is in the low region (all x86 code, and x64 code within reach), the rest
     /// are near-guest regions for far x64 code.
     caches: Vec<Bump>,
@@ -351,6 +353,11 @@ impl Vcpu {
         let stubs = stubs::build(ctx_addr, &mut |a: &mut CodeAssembler, labels: &[CodeLabel]| {
             emit_into(&mut stub_bump, a, labels).expect("stub area exhausted")
         });
+        let mut miss = [0u64; 2];
+        for mode in [Mode::X64, Mode::X86] {
+            let mut a = translate::ibl_miss_stub(ctx_addr, stubs.exit, mode);
+            miss[mode as usize] = emit_into(&mut stub_bump, &mut a, &[]).expect("stub area exhausted").0;
+        }
         // SAFETY: freshly committed, zeroed memory owned by `region`.
         let c = unsafe { &mut *ctx };
         c.state = CpuState::default();
@@ -361,12 +368,13 @@ impl Vcpu {
         c.cache_count = 1;
         c.exit_from_handler = stubs.exit_from_handler;
         c.exit_ptr = stubs.exit;
-        Ok(Vcpu {
+        let mut vcpu = Vcpu {
             engine: engine.clone(),
             region: Arc::new(region),
             ctx,
             stubs,
             ibl,
+            ibl_miss: miss,
             caches: vec![Bump::new(cache_lo, base + REGION_SIZE as u64)],
             near: Vec::new(),
             blocks: Vec::new(),
@@ -384,7 +392,9 @@ impl Vcpu {
             stoppable: false,
             translated_selectors: [0; 6],
             stats: Stats::default(),
-        })
+        };
+        vcpu.reset_ibl();
+        Ok(vcpu)
     }
 
     fn ctx(&self) -> &Context {
@@ -532,6 +542,16 @@ impl Vcpu {
         });
     }
 
+    fn reset_ibl(&mut self) {
+        for mode in [Mode::X64, Mode::X86] {
+            let t = self.ibl[mode as usize] as *mut u64;
+            for i in 0..IBL_ENTRIES as usize {
+                // SAFETY: the table lies in our low region.
+                unsafe { *t.add(i) = self.ibl_miss[mode as usize] };
+            }
+        }
+    }
+
     /// Drop every translation.
     pub fn flush(&mut self) {
         self.blocks.clear();
@@ -541,9 +561,7 @@ impl Vcpu {
         for c in &mut self.caches {
             c.reset();
         }
-        for t in self.ibl {
-            unsafe { core::ptr::write_bytes(t as *mut u8, 0, (IBL_ENTRIES * 16) as usize) };
-        }
+        self.reset_ibl();
         self.stats.cache_flushes += 1;
     }
 
@@ -631,7 +649,8 @@ impl Vcpu {
             self.blocks.push(Block {
                 guest_pc: pc,
                 mode,
-                host,
+                start: host,
+                host: host + u64::from(out.entry_offset),
                 size: out.code.len() as u32,
                 offsets: out.offsets,
                 metas: out.metas,
@@ -647,21 +666,18 @@ impl Vcpu {
             }
             if temp.is_none() {
                 self.by_guest.insert((pc, mode), id);
-                // IBL entry: (-guest_pc, host) at the low 16 bits of the guest pc.
-                let e = self.ibl[mode as usize] + (pc & 0xFFFF) * 16;
-                unsafe {
-                    *(e as *mut u64) = pc.wrapping_neg();
-                    *((e + 8) as *mut u64) = host;
-                }
+                // IBL entry for the low 16 bits of the guest pc: the block's checking prologue.
+                let e = self.ibl[mode as usize] + (pc & 0xFFFF) * 8;
+                unsafe { *(e as *mut u64) = host };
             }
-            return Ok(host);
+            return Ok(host + u64::from(out.entry_offset));
         }
     }
 
     fn block_at_host(&self, host_pc: u64) -> Option<&Block> {
         let (_, &b) = self.by_host.range(..=host_pc).next_back()?;
         let blk = &self.blocks[b];
-        (host_pc < blk.host + u64::from(blk.size)).then_some(blk)
+        (host_pc < blk.start + u64::from(blk.size)).then_some(blk)
     }
 
     fn patch(&mut self, site: usize, target_host: u64) {

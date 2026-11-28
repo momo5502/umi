@@ -9,8 +9,6 @@ use core::mem::offset_of;
 pub const SPILL_RAX: usize = 0;
 pub const SPILL_RCX: usize = 1;
 pub const SPILL_RDX: usize = 2;
-/// Indirect-jump target for `jmp [slot]` after an IBL hit.
-pub const SPILL_JMP: usize = 3;
 /// Scratch register of a segment-override rewrite (which register is recorded in `Meta::seg`).
 pub const SPILL_SEG: usize = 4;
 
