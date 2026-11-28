@@ -1084,17 +1084,40 @@ impl Vcpu {
                 _ => (8, 4),
             },
         };
-        // The full host FIP, from the FXSAVE the cache code did right after the guest's save.
-        let scratch = &self.ctx().fx_scratch.0;
-        let fip = if self.mode == Mode::X64 {
-            u64::from_le_bytes(scratch[8..16].try_into().unwrap())
-        } else {
-            u64::from(u32::from_le_bytes(scratch[8..12].try_into().unwrap()))
-        };
+        // Hardware that didn't store a FIP here (AMD's FXSAVE without a pending exception) leaves
+        // nothing to translate: keep the native result.
+        match self.load(area + off, width) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        // The host FIP, captured by the cache code just before the guest's save.
+        let fip = self.captured_fip();
         let guest = self.block_at_host(fip).and_then(|b| b.meta_at(fip)).map(|m| m.guest_pc).filter(|&g| g != 0);
         if let Some(g) = guest {
             let _ = self.engine.guest_store(area + off, &g.to_le_bytes()[..width], Some(Arc::as_ptr(&self.shared)));
         }
+    }
+
+    /// The host FIP from the scratch captures: FXSAVE's (full width; Intel) if it points into our
+    /// caches, else FNSTENV's low 32 bits (AMD) completed with the high bits of a cache region.
+    fn captured_fip(&self) -> u64 {
+        let c = self.ctx();
+        let x = &c.fx_scratch.0;
+        let in_cache = |a: u64| c.cache_ranges[..c.cache_count as usize].iter().any(|&[lo, hi]| a >= lo && a < hi);
+        let fx = if self.mode == Mode::X64 {
+            u64::from_le_bytes(x[8..16].try_into().unwrap())
+        } else {
+            u64::from(u32::from_le_bytes(x[8..12].try_into().unwrap()))
+        };
+        if in_cache(fx) {
+            return fx;
+        }
+        let low = u64::from(u32::from_le_bytes(x[512 + 12..512 + 16].try_into().unwrap()));
+        c.cache_ranges[..c.cache_count as usize]
+            .iter()
+            .flat_map(|&[lo, hi]| [(lo & !0xFFFF_FFFF) | low, (hi & !0xFFFF_FFFF) | low])
+            .find(|&a| in_cache(a))
+            .unwrap_or(0)
     }
 
     /// Emulate popf (always) and pushf (while single-stepping), keeping TF virtual.

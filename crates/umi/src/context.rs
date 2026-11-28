@@ -61,7 +61,8 @@ pub struct Context {
 pub struct Xsave(pub [u8; XSAVE_CAPACITY]);
 
 #[repr(C, align(64))]
-pub struct FxArea(pub [u8; 512]);
+/// [0..512): FXSAVE image; [512..540): 28-byte FNSTENV image.
+pub struct FxArea(pub [u8; 576]);
 
 pub const OFF_GPR: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, gpr) as u64;
 pub const OFF_RFLAGS: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, rflags) as u64;

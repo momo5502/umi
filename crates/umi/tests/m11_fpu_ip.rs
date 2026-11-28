@@ -5,6 +5,16 @@ use iced_x86::code_asm::*;
 use iced_x86::BlockEncoderOptions;
 use umi::{reg, Engine, Exit, Mode, Prot, Vcpu};
 
+/// What a native run would store as FXSAVE's FIP for an x87 instruction at `guest`: Intel records
+/// it; AMD only does with an exception pending (so 0 here). Never a code-cache address.
+fn expected_fxsave_fip(guest: u64) -> u64 {
+    if umi::host::detect().vendor_str() == "AuthenticAMD" {
+        0
+    } else {
+        guest
+    }
+}
+
 fn guest(base: u64, bits: u32, f: impl FnOnce(&mut CodeAssembler) -> Vec<CodeLabel>) -> (std::sync::Arc<Engine>, Vcpu, Vec<u64>) {
     let engine = Engine::new().unwrap();
     engine.map(base, 0x1_0000, Prot::RX).unwrap();
@@ -57,7 +67,7 @@ fn fxsave64_reports_the_guest_fip() {
     assert!(matches!(cpu.run(), Exit::Syscall { .. }));
     let mut fip = [0u8; 8];
     e.read(area + 8, &mut fip).unwrap();
-    assert_eq!(u64::from_le_bytes(fip), l[0]);
+    assert_eq!(u64::from_le_bytes(fip), expected_fxsave_fip(l[0]));
 }
 
 #[test]
@@ -79,7 +89,7 @@ fn saved_fip_survives_a_cache_flush() {
     assert!(matches!(cpu.run(), Exit::Syscall { .. }));
     let mut fip = [0u8; 8];
     e.read(area + 8, &mut fip).unwrap();
-    assert_eq!(u64::from_le_bytes(fip), l[0]);
+    assert_eq!(u64::from_le_bytes(fip), expected_fxsave_fip(l[0]));
 }
 
 #[test]

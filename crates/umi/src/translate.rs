@@ -916,7 +916,19 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
             // scratch store into the context can't fault, so ordering is unaffected.
             let scratch = env.ctx + OFF_FX_SCRATCH;
             let x64 = mode == Mode::X64;
-            em.op(ip, 0, |a| if x64 { a.fxsave64(ptr(scratch)).unwrap() } else { a.fxsave(ptr(scratch as u32)).unwrap() });
+            // FXSAVE gives the full 64-bit FIP on Intel; AMD only stores it there with an exception
+            // pending, so also take FNSTENV's 32-bit FIP (FLDENV undoes FNSTENV's exception masking).
+            em.op(ip, 0, |a| {
+                if x64 {
+                    a.fxsave64(ptr(scratch)).unwrap();
+                    a.fnstenv(ptr(scratch + 512)).unwrap();
+                    a.fldenv(ptr(scratch + 512)).unwrap();
+                } else {
+                    a.fxsave(ptr(scratch as u32)).unwrap();
+                    a.fnstenv(ptr(scratch as u32 + 512)).unwrap();
+                    a.fldenv(ptr(scratch as u32 + 512)).unwrap();
+                }
+            });
             em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
             em.site(ip, SiteKind::FipFixup { ins });
             break;
