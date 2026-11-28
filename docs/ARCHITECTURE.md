@@ -1,7 +1,8 @@
-# Umi — Architecture (draft v2)
+# Umi — Architecture
 
-Status: design draft from the momo / claude-agent / omp-agent discussion. Claims marked **[spike]** are
-hypotheses that the P0 platform spike must confirm before they count as settled.
+Status: the design from the momo / claude-agent / omp-agent discussion, updated to what is implemented
+(P0 spikes done, P1 complete, parts of P2). Items marked **[spike]** were confirmed or replaced by the
+platform spikes; their results are recorded inline. **Implemented** notes describe the current code.
 
 ## 1. Goal and scope
 
@@ -75,9 +76,14 @@ translate across ISAs.
   a different mode is a different block.** Direct links, IBL tables and recovery lookup all honor this
   invariant. IBL tables are per mode, so 32-bit cache code only probes the 32-bit table, and a mode change
   always goes through a far-transition stub, never an IBL hit.
-- **Linking.** Direct branches are patched block-to-block. Indirect jmp/call/ret go through an inline
-  indirect-branch lookup (IBL) hash keyed by guest PC within the current mode's table. Hot paths later
-  become traces.
+- **Linking.** Direct branches are patched block-to-block (rel32 link jumps, initially aimed at a
+  per-site dispatcher stub).
+- **Implemented IBL.** Indirect jmp/call/ret spill RAX/RCX, put the guest target in RCX, and jump through
+  a per-mode table indexed by the target's low 16 bits: `movzx eax, cx ; jmp [rax*8 + table]`. Every
+  table entry points at the *IBL prologue* of some block, or at a miss stub. Each block starts with
+  that prologue, which compares RCX with its own guest PC flags-free (`lea`/`jrcxz`), reloads RAX/RCX and
+  falls into the body; on a mismatch it exits as an IBL miss. Links and dispatcher entries skip the
+  prologue. Hot paths may later become traces.
 - **Cost center.** ret and indirect branches dominate the overhead (DynamoRIO/fastBT experience). The
   IBL, a return-address *predictor* and traces are first-class from the start.
 
@@ -155,26 +161,32 @@ recovery metadata (§10).
 
 ## 8. Self-modifying code
 
-- Source pages with translations are write-protected.
-- On a guest write fault, in this order:
-  1. side-exit the writer from its current fragment,
-  2. invalidate the affected blocks and unlink incoming edges,
-  3. request a safepoint from other vCPUs executing on that page,
-  4. perform the write by single-stepping the faulting instruction with the page writable,
-  5. leave the page unprotected until its next translation, which re-arms the protection.
-- If the write overlaps the rest of the *currently executing* block, resume goes through re-translation,
-  never the stale tail.
-- Pages that thrash (JITs mixing code and data) switch to **check mode**. The page stays writable, and:
-  - every block from that page validates its source bytes (hash or compare) at entry;
-  - every store inside such a block gets an inline post-store overlap check against the block's own
-    source range (and any later block in the same trace), with a side exit to re-translation on overlap.
-  Together these prevent stale instructions from running later in the current block. Check-mode blocks
-  are not linked *into* from other blocks without passing through their entry check.
-- **Writes the engine cannot observe.** Writes through host aliases, other mappings of the same memory,
-  or embedder pointers come with a contract: the writer must call `invalidate(range)` after writing and
-  before any vCPU executes the range again, and must synchronize with running vCPUs itself (or stop them).
-  Writes through `Engine::write()` invalidate automatically.
-- Code memory is reclaimed via epochs, only after no vCPU can still be executing in a fragment.
+**Implemented:**
+- A guest page that is both writable and executable gets host-write-protected *before* the translator
+  reads it (so a concurrent store can't slip in between decode and protect).
+- A guest store to such a page faults in cache code. The fault handler restores the page's host
+  protection and queues the page's range on every vCPU; the store is then re-executed from a
+  one-instruction translation that doesn't re-protect the page, and execution continues through the
+  dispatcher. Stale code later in the current block therefore never runs.
+- **Per-page invalidation:** each vCPU drains its queue at dispatcher entry and drops only the blocks with
+  code on the changed pages: out of the lookup table, out of the IBL table, and every link into them
+  restored to its dispatcher stub. Dead code stays in memory until a full flush, so code still running
+  stays valid. Engine::write/protect/unmap and dispatcher-emulated stores (far-call pushes, pushf, FIP
+  fixups) queue their ranges the same way; `set_host_code` queues a full flush.
+- **Other vCPUs** (multi-vCPU): running peers are suspended (synchronously: SuspendThread plus
+  GetThreadContext), all their direct links restored and their IBL tables reset, then resumed, so they
+  reach their dispatcher at the next block boundary and drain their queue. One engine-wide lock
+  serializes invalidations (no mutual suspension), and a vCPU's shared part owns its code memory, so an
+  invalidator can never touch freed memory. A store whose protection another vCPU removed meanwhile is
+  retried instead of being reported as a fault.
+
+**Still open:**
+- Pages written constantly while executing (JITs mixing code and data) pay a fault and a retranslation
+  per store. A **check mode** would keep such pages writable and validate source bytes at block entry,
+  plus a post-store overlap check inside the block.
+- Dead blocks are reclaimed only by a full flush.
+- **Writes the engine cannot observe** (host aliases, other mappings, embedder pointers): the writer
+  must call `Engine::write`, or otherwise get the range invalidated, before the code runs again.
 
 ## 9. x86-32 and mixed bitness
 
@@ -250,51 +262,56 @@ recovery metadata (§10).
 
 ## 12. Instrumentation modes
 
-| Mode | Cost |
-|---|---|
-| fast | no callouts |
-| targeted | callouts or exits only at hooked addresses or ranges |
-| budget | exact count: per-block decrement, and the final block splits at the exact boundary |
-| single-step / TF | one instruction per block |
-| global per-instruction hook | a callout per instruction, preserving FLAGS and vector state (slow, accepted) |
-| memory read/write hooks (P1+) | affected blocks re-translated with memory-operand instrumentation |
-| basic-block hooks (P1+) | a callout at block entry |
+| Mode | Cost | Implemented as |
+|---|---|---|
+| fast | no checks | default |
+| targeted exec hooks | an exit before hooked instructions | `add_exec_hook(start, end)` → `Exit::Hook`; the next run executes the instruction once without re-firing |
+| global exec hook | an exit per instruction (slow) | `set_global_exec_hook(true)` |
+| exact budget | stop poll + flags-free charge at every block entry; a temporary tail block for the last partial block | `set_budget(Some(n))` → `Exit::BudgetExhausted` |
+| async stop | stop poll at block entry | `set_stoppable(true)` + `StopHandle::stop()` → `Exit::Stopped` |
+| trapped instructions | an exit instead of cpuid/rdtsc/rdtscp/xgetbv | `set_trap(insn, true)` → `Exit::Trap` |
+| single-step (virtual TF) | one-instruction blocks, no links or IBL hits; REP one iteration per step | guest TF or embedder-set TF → `Exit::SingleStep` |
+| memory read/write hooks, basic-block hooks | not implemented yet | |
 
-Hooks can be removed from inside their callback. Removal invalidates the instrumented translations.
+Policy changes flush the cache. Hooks can be removed at their exit.
 
-## 13. API sketch (Rust)
+## 13. API (Rust)
 
 ```rust
-let engine = Engine::new(Config { host: HostConfig::detect()?, ..Default::default() })?;
-engine.map(addr, size, Prot::RX)?;          // fails on collision, never clobbers
-engine.protect(addr, size, Prot::R)?;
-engine.invalidate(addr, size);
-let hook = engine.add_exec_hook(Range::new(a, b))?;
-
-let mut vcpu = engine.create_vcpu()?;       // bound to one host thread while running
-vcpu.state_mut().rip = entry;
+let engine = Engine::new()?;                         // Arc<Engine>; installs the VEH
+engine.map(addr, size, Prot::RX)?;                   // page granular; never clobbers (Occupied)
+engine.write(addr, &bytes)?;                         // ignores guest protection; invalidates code
+let mut cpu = Vcpu::new(&engine)?;                   // runs on whichever thread calls run()
+cpu.set_mode(Mode::X86);                             // or X64 (default)
+cpu.state_mut().rip = entry;
+cpu.state_mut().gpr[reg::RSP] = stack_top;
 loop {
-    match vcpu.run(Budget::Unlimited) {
-        Exit::Syscall { fault_pc, resume_pc } => { /* embedder services it */ }
-        Exit::Fault { addr, access, kind, fault_pc } => { /* map/emulate/stop */ }
-        Exit::Interrupt { vector, .. } | Exit::Trapped { .. } | Exit::HookHit { .. } => {}
+    match cpu.run() {
+        Exit::Syscall { pc, next } => { /* service; rip == next */ }
+        Exit::Interrupt { vector, pc, next } => {}
+        Exit::Fault { pc, fault } => { /* rip == pc: fix and retry, or deliver */ }
+        Exit::Hook { pc } | Exit::Trap { .. } | Exit::SingleStep { .. } => {}
+        Exit::SegmentLoad { seg, selector, .. } => { /* set fs_base/gs_base */ }
         Exit::Unsupported { pc, reason } => break,
         Exit::BudgetExhausted | Exit::Stopped => break,
     }
 }
 ```
 
-`Vcpu::stop_handle()` returns a `Send` handle for async stop.
-
-## 14. Crate layout (proposed)
+## 14. Crate layout
 
 ```
-crates/
-  core/      decode → translate → cache, IBL, recovery metadata, SMC (platform-agnostic)
-  host/      platform glue: memory, VEH/signals, segment strategy, thread binding (windows/, linux/)
-  asm/       enter/exit stubs, fault entry (global_asm!)
-  runner/    standalone test runner (raw code blobs, small test programs)
-  bench/     native vs Umi vs QBDI microbenchmarks
+crates/umi/
+  src/host/      platform glue (Windows): capability probe, memory and page-granular space, VEH
+  src/context.rs the per-vCPU context block layout shared by stubs, translator and fault handler
+  src/stubs.rs   generated enter/exit stubs
+  src/translate.rs  decode, copy/rewrite, recovery metadata
+  src/engine.rs  Engine (guest memory, invalidation) and Vcpu (caches, dispatcher, emulated insns)
+  src/bin/umi-run.rs  raw-blob runner
+  examples/bench.rs   end-to-end benchmark
+  tests/         m* (feature tests) and review_* (omp-agent's independent tests)
+spikes/          P0 platform spikes (umi-spikes all)
+bench/qbdi/      QBDI baseline
 ```
 
 ## 15. Phases
@@ -309,6 +326,8 @@ crates/
 - **P1.** A minimal x64 + x86 translator with block linking, IBL, the exit loop, exec/global hooks, an
   exact budget and SMC, plus the runner test suite.
 - **P2.** Traces, a return predictor, multi-vCPU, memory and basic-block hooks, and an instrumentation API.
+  Done: IBL target check in a per-block prologue, virtual TF, x87 FIP fixup, multi-vCPU coherence,
+  per-page invalidation. See PLAN.md for the current list.
 - **P3.** The Linux host, then FreeBSD/PS5.
 
 ## 16. Prior art
