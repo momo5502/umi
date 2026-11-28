@@ -156,7 +156,6 @@ pub fn build_stubs_full(mem: &mut LowMem, ctx: u64, opts: StubOpts) -> Stubs {
     let caps = umi::host::detect();
     // Spike prerequisites; the engine must turn these into explicit init errors.
     assert!(caps.xsave_size as usize <= XSAVE_CAPACITY, "XSAVE area larger than the spike's fixed buffer");
-    assert!(!use_xsave || caps.xsaveopt, "XSAVEOPT required by the spike stubs");
     assert!(caps.user_shadow_stack == Some(false), "user shadow stack active or unknown: generated call/ret paths unsafe");
 
     let c = |off: u64| abs(ctx + off);
@@ -234,7 +233,11 @@ pub fn build_stubs_full(mem: &mut LowMem, ctx: u64, opts: StubOpts) -> Stubs {
     if use_xsave {
         a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
         a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
-        a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+        if caps.xsaveopt {
+            a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+        } else {
+            a.xsave64(ptr(ctx + OFF_XSAVE)).unwrap();
+        }
     }
     if own_fs {
         a.mov(rax, c(OFF_HOST_FSBASE)).unwrap();
