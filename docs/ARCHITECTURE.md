@@ -164,11 +164,12 @@ recovery metadata (§10).
 **Implemented:**
 - A guest page that is both writable and executable gets host-write-protected *before* the translator
   reads it (so a concurrent store can't slip in between decode and protect).
-- A guest store to such a page faults in cache code. The fault handler only restores the page's host
-  protection and *defers* the change: the store is re-executed from a one-instruction translation
-  that doesn't re-protect the page, and only once it has retired (or `run` exits for any other
-  reason, e.g. a partial REP that faults later) is the page's range queued on every vCPU. Before
-  that point nothing could have observed the new bytes; after it, no peer can run the old ones.
+- A guest store to such a page faults in cache code. The fault handler opens the page's SMC write
+  window (below): it drops every translation of the page on all vCPUs while the page is still
+  protected, then restores its host protection. The store is re-executed from a one-instruction
+  translation that doesn't re-protect the page. Once it has retired (or `run` exits for any other
+  reason, e.g. a partial REP that faults later), the window closes and the page's range is queued
+  on every vCPU again.
 - **Per-page invalidation:** each vCPU drains its queue at dispatcher entry and drops only the blocks
   whose decoded source bytes lie on the changed pages: out of the lookup table, out of the IBL table,
   and every link into them restored to its dispatcher stub. Dead code stays in memory until a full
