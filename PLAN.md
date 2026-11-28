@@ -36,7 +36,7 @@ in `spikes/` plus a short result note in `docs/spike-results.md`.
 - [x] S2b: S2 coverage gaps: YMM upper halves, x87 state and MXCSR across VEH/NtContinue, repaired-fault
       retry, explicit host nonvolatile-register canaries for S1/S2.
 - [x] S2c: integrate TEB stack-bounds swap (StackBase/StackLimit/DeallocationStack) into enter/exit.
-- [ ] S6: `VirtualAlloc2` placeholder reservation: atomic fixed map, collision failure, low-4 GiB pool.
+- [x] S6: `VirtualAlloc2` placeholder reservation: atomic fixed map, collision failure, low-4 GiB pool.
 
 Exit criterion: every gate is either confirmed, or its fallback is **demonstrated on the gate's
 minimal failing scenario**. A merely named fallback does not count. For example, if compat mode fails,
