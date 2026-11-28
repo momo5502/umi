@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 //! Differential tests on real Windows library code: the same msvcrt / ntdll functions called natively
 //! and under Umi (host-code mode, guest GS = the real TEB), with results compared. Exercises the
 //! translator on large compiler- and hand-written code (SSE, string ops, TEB/TLS access, callbacks).

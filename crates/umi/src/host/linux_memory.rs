@@ -59,7 +59,7 @@ impl LowRegion {
     pub fn new(size: usize) -> Result<Self, MemError> {
         for _ in 0..32 {
             let base = map_at(0, size, libc::MAP_32BIT)?;
-            let end = base.checked_add(size as u64).unwrap_or(u64::MAX);
+            let end = base.saturating_add(size as u64);
             if base >= LOW_CACHE_FLOOR && end <= 0x8000_0000 {
                 return Ok(Self { base, size });
             }
@@ -176,7 +176,7 @@ pub fn host_executable(addr: u64, len: u64) -> bool {
         if hi <= current {
             continue;
         }
-        if lo > current || !perms.as_bytes().get(2).is_some_and(|&b| b == b'x') {
+        if lo > current || perms.as_bytes().get(2).is_none_or(|&b| b != b'x') {
             return false;
         }
         current = hi.min(end);

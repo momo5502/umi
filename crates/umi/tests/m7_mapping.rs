@@ -1,13 +1,71 @@
-//! Page-granular guest mappings on top of 64 KiB host reservations. Ranges 0x0C00_0000..0x0CF0_0000.
+//! Page-granular guest mappings over platform host reservations. Ranges 0x0C00_0000..0x0CF0_0000.
 
 use iced_x86::code_asm::*;
 use umi::{reg, Access, Engine, Error, Exit, Fault, Prot, Vcpu};
-use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualQuery,
+    MEMORY_BASIC_INFORMATION,
+};
 
-fn state(addr: u64) -> u32 {
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-    unsafe { VirtualQuery(addr as *const _, &mut m, core::mem::size_of_val(&m)) };
-    m.State
+#[cfg(windows)]
+fn host_reserve(addr: u64, size: usize) {
+    assert_eq!(
+        unsafe { VirtualAlloc(addr as *const _, size, MEM_RESERVE, PAGE_NOACCESS) } as u64,
+        addr
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn host_reserve(addr: u64, size: usize) {
+    let got = unsafe {
+        libc::mmap(
+            addr as *mut _,
+            size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    assert_eq!(got as u64, addr);
+}
+
+#[cfg(windows)]
+fn host_release(addr: u64, _size: usize) {
+    assert_ne!(unsafe { VirtualFree(addr as *mut _, 0, MEM_RELEASE) }, 0);
+}
+
+#[cfg(target_os = "linux")]
+fn host_release(addr: u64, size: usize) {
+    assert_eq!(unsafe { libc::munmap(addr as *mut _, size) }, 0);
+}
+
+#[cfg(windows)]
+fn host_free(addr: u64) -> bool {
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+    unsafe { VirtualQuery(addr as *const _, &mut info, core::mem::size_of_val(&info)) };
+    info.State == MEM_FREE
+}
+
+#[cfg(target_os = "linux")]
+fn host_free(addr: u64) -> bool {
+    let got = unsafe {
+        libc::mmap(
+            addr as *mut _,
+            0x1000,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    if got == libc::MAP_FAILED {
+        false
+    } else {
+        host_release(got as u64, 0x1000);
+        true
+    }
 }
 
 #[test]
@@ -64,14 +122,14 @@ fn misaligned_overlapping_and_host_owned_ranges_fail() {
     assert!(matches!(engine.map(g, 0x800, Prot::RW), Err(Error::Misaligned)));
     engine.map(g, 0x2000, Prot::RW).unwrap();
     assert!(matches!(engine.map(g + 0x1000, 0x1000, Prot::RW), Err(Error::Occupied)));
-    // A host reservation in a granule the guest range touches.
+    // A host reservation in a range the guest mapping touches.
     let host = g + 0x2_0000;
-    assert_eq!(unsafe { VirtualAlloc(host as *const _, 0x1_0000, MEM_RESERVE, PAGE_NOACCESS) } as u64, host);
+    host_reserve(host, 0x1_0000);
     assert!(matches!(engine.map(host + 0x1000, 0x1000, Prot::RW), Err(Error::Occupied)));
-    // A guest range ending in the host's granule fails without leaking its own reservations.
+    // A guest range ending in the host reservation fails without leaking its own reservations.
     assert!(matches!(engine.map(g + 0x1_0000, 0x1_1000, Prot::RW), Err(Error::Occupied)));
-    assert_eq!(state(g + 0x1_0000), MEM_FREE);
-    unsafe { VirtualFree(host as *mut _, 0, MEM_RELEASE) };
+    assert!(host_free(g + 0x1_0000));
+    host_release(host, 0x1_0000);
 }
 
 #[test]
@@ -90,9 +148,12 @@ fn mappings_spanning_reservations_and_release() {
     engine.read(big, &mut back).unwrap();
     assert_eq!(back, data);
     engine.unmap(g).unwrap();
-    assert_ne!(state(g), MEM_FREE, "granule still holds pages of `big`");
+    #[cfg(windows)]
+    assert!(!host_free(g), "Windows granule still holds pages of `big`");
+    #[cfg(target_os = "linux")]
+    assert!(host_free(g), "Linux releases the independent first page");
     engine.unmap(big).unwrap();
     for gr in [g, g + 0x1_0000, g + 0x2_0000] {
-        assert_eq!(state(gr), MEM_FREE, "granule {gr:#x} released");
+        assert!(host_free(gr), "reservation at {gr:#x} was not released");
     }
 }

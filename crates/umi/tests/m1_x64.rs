@@ -231,13 +231,43 @@ fn load_fault_is_precise_and_retryable() {
     assert_eq!(g.cpu.state().gpr[reg::RAX], 0x1234 + 5);
 }
 
-/// Under the native-stack contract a fault needs usable stack below RSP (Windows builds the
-/// exception frame there). A guard page satisfies that: the guest's push touches it first, the
-/// kernel clears the guard and reports STATUS_GUARD_PAGE_VIOLATION, and the frame fits in that page.
-fn guard_page(addr: u64) {
-    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_GUARD, PAGE_READWRITE};
+/// Make the page below RSP fault when a translated call pushes its return address.
+#[cfg(windows)]
+fn fault_stack_page(addr: u64) {
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE, VirtualProtect};
     let mut old = 0;
-    assert_ne!(unsafe { VirtualProtect(addr as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old) }, 0);
+    assert_ne!(
+        unsafe { VirtualProtect(addr as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old) },
+        0
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn fault_stack_page(addr: u64) {
+    assert_eq!(unsafe { libc::mprotect(addr as *mut _, 0x1000, libc::PROT_NONE) }, 0);
+}
+
+#[cfg(windows)]
+fn restore_stack_page(_addr: u64) {}
+
+#[cfg(target_os = "linux")]
+fn restore_stack_page(addr: u64) {
+    assert_eq!(
+        unsafe { libc::mprotect(addr as *mut _, 0x1000, libc::PROT_READ | libc::PROT_WRITE) },
+        0
+    );
+}
+
+#[cfg(windows)]
+fn no_access_page(addr: u64) {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+    let mut old = 0;
+    assert_ne!(unsafe { VirtualProtect(addr as *const _, 0x1000, PAGE_NOACCESS, &mut old) }, 0);
+}
+
+#[cfg(target_os = "linux")]
+fn no_access_page(addr: u64) {
+    assert_eq!(unsafe { libc::mprotect(addr as *mut _, 0x1000, libc::PROT_NONE) }, 0);
 }
 
 #[test]
@@ -255,9 +285,9 @@ fn faulting_call_push_leaves_state_before_call() {
         a.ret().unwrap();
     });
     let stack = g.code + 0x2_0000;
-    // RSP at the bottom of the second stack page; the first page is a guard page.
+    // RSP at the bottom of the second stack page; writes to the first page fault.
     let stack_ptr = stack + 0x2000;
-    guard_page(stack + 0x1000);
+    fault_stack_page(stack + 0x1000);
     g.cpu.state_mut().gpr[reg::RSP] = stack_ptr;
     g.cpu.state_mut().gpr[reg::RDX] = 0xD0D0;
     match g.cpu.run() {
@@ -266,8 +296,8 @@ fn faulting_call_push_leaves_state_before_call() {
     }
     assert_eq!(g.cpu.state().gpr[reg::RSP], stack_ptr, "stack_ptr unchanged by the faulting call");
     assert_eq!(g.cpu.state().gpr[reg::RDX], 0xD0D0);
-    // Re-arm the guard, skip the direct call, and fault the indirect one.
-    guard_page(stack + 0x1000);
+    // Keep the page faulting, skip the direct call, and fault the indirect one.
+    fault_stack_page(stack + 0x1000);
     g.cpu.state_mut().rip = g.code + 5;
     match g.cpu.run() {
         Exit::Fault { pc, .. } => assert_eq!(pc, g.code + 12),
@@ -275,7 +305,8 @@ fn faulting_call_push_leaves_state_before_call() {
     }
     assert_eq!(g.cpu.state().gpr[reg::RSP], stack_ptr);
     assert_eq!(g.cpu.state().gpr[reg::RDX], g.code + 17, "rdx keeps the guest value (lea result), not the scratch copy");
-    // The guard is gone now: retrying the call succeeds.
+    // Make the stack writable: retrying the call succeeds.
+    restore_stack_page(stack + 0x1000);
     expect_syscall(&mut g);
     assert_eq!(g.cpu.state().gpr[reg::RSP], stack_ptr);
 }
@@ -288,11 +319,7 @@ fn faulting_ret_pop() {
     // RSP at the start of a no-access page with a usable page below it for the exception frame.
     let page = g.code + 0x2_8000;
     g.engine.protect(g.code + 0x2_0000, Prot::RW).unwrap();
-    {
-        use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_NOACCESS};
-        let mut old = 0;
-        assert_ne!(unsafe { VirtualProtect(page as *const _, 0x1000, PAGE_NOACCESS, &mut old) }, 0);
-    }
+    no_access_page(page);
     g.cpu.state_mut().gpr[reg::RSP] = page;
     g.cpu.state_mut().gpr[reg::RAX] = 1;
     g.cpu.state_mut().gpr[reg::RCX] = 2;
