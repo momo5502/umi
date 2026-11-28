@@ -47,6 +47,10 @@ const PAGE: u64 = 0x1000;
 
 /// SMC faults on one page before it goes to check mode (single-vCPU engines only).
 const CHECK_MODE_THRESHOLD: u32 = 4;
+/// ... within this window.
+const CHECK_MODE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+/// SMC hit-table size at which expired entries are pruned.
+const SMC_HITS_PRUNE_AT: usize = 256;
 
 const TF: u64 = 0x100;
 /// RFLAGS bits a CPL3 popf/iret may change (IF and IOPL are not, at IOPL 0): CF PF AF ZF SF TF DF OF
@@ -84,7 +88,8 @@ pub struct Engine {
     /// writable; their blocks check their own source bytes instead (ARCHITECTURE §8).
     check_pages: Mutex<HashSet<u64>>,
     /// SMC faults per page, to decide when a page goes to check mode.
-    smc_hits: Mutex<HashMap<u64, u32>>,
+    /// Per page: (start of the current window, SMC faults in it).
+    smc_hits: Mutex<HashMap<u64, (std::time::Instant, u32)>>,
     /// Serializes vCPU registration against entering check mode, so check mode never coexists with
     /// a second vCPU.
     registration: Mutex<()>,
@@ -274,8 +279,18 @@ impl Engine {
             return false;
         }
         let hits = {
+            let now = std::time::Instant::now();
             let mut h = self.smc_hits.lock().unwrap();
-            let n = h.entry(page).or_insert(0);
+            // Bounded: once the table is large, forget pages whose window has expired.
+            if h.len() >= SMC_HITS_PRUNE_AT {
+                h.retain(|_, (start, _)| now.duration_since(*start) < CHECK_MODE_WINDOW);
+            }
+            let (start, n) = h.entry(page).or_insert((now, 0));
+            // Only faults within one window count: rare writes never add up to check mode.
+            if now.duration_since(*start) >= CHECK_MODE_WINDOW {
+                *start = now;
+                *n = 0;
+            }
             *n = n.saturating_add(1);
             *n
         };

@@ -190,7 +190,7 @@ recovery metadata (§10).
   a copy. Emulated accesses may straddle adjacent mappings (checked piece by piece, all-or-nothing).
 
 **Check mode** (single-vCPU engines only). A page that takes `CHECK_MODE_THRESHOLD` SMC faults
-stays writable instead of being re-protected, so JIT-style code that keeps patching it no longer faults.
+within `CHECK_MODE_WINDOW` (100 ms; slower writes never add up) stays writable instead of being re-protected, so JIT-style code that keeps patching it no longer faults.
 Blocks translated from such a page (or reaching into one) carry a byte snapshot of their source:
 - **At entry** they compare it (flags-free: `mov rcx,[src]`, `mov rax,-imm`, `lea rcx,[rcx+rax]`,
   `jrcxz`, RAX/RCX spilled; exact-width tails, nothing past the source is read). On a mismatch the
@@ -200,7 +200,8 @@ Blocks translated from such a page (or reaching into one) carry a byte snapshot 
   runs instructions it has just rewritten. The unexecuted rest of a counted block is refunded, and
   under single-step the retired store completes the step (an entry mismatch never does: nothing ran,
   so it just retranslates). Entry mismatches, post-store exits and fault rechecks are counted apart.
-- SMC hit counts are kept only while the engine has one vCPU, saturate, and are dropped for ranges
+- SMC hit counts are windowed, kept only while the engine has one vCPU, saturate, are pruned once
+  the table is large, and are dropped for ranges
   that are protected or unmapped (and when check mode is left), so history never carries across.
 - **On a fault exit** from a checked block (a store that faulted after partially retiring, e.g. a
   REP), the source is compared again before the fault is delivered.
@@ -238,9 +239,10 @@ page's check state. `Engine::write` stays synchronously coherent (it invalidates
 - **SS before entering compat mode:** every far jump into compat mode first reloads SS with the
   host's selector (`mov ss, m16`, no scratch register). After an interrupt the kernel runs with a null
   SS, and on AMD a SYSRET back to user mode loads the selector without fixing its hidden attributes.
-  64-bit code ignores SS, but the first compat-mode stack access then faults. Linux works around the
-  same erratum (X86_BUG_SYSRET_SS_ATTRS). It showed up as a rare CI-only fault at a 32-bit guest's
-  first `pushfd`.
+  64-bit code ignores SS, but the first compat-mode stack access then faults (Linux works around this
+  erratum as X86_BUG_SYSRET_SS_ATTRS). A rare CI-only fault at a 32-bit guest's first `pushfd` matches
+  it and has not recurred since; that is a plausible explanation, not a proven one (the failing run
+  recorded neither the CPU vendor nor the SS state).
 - **Guest stack faults (omp probe):** a fault with garbage RSP terminates the process before VEH runs.
   A fault near a guard page works when the enter/exit stubs swap TEB StackBase/StackLimit/DeallocationStack
   to the guest stack bounds. That swap is the plan of record.
