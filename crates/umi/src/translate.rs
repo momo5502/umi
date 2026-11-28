@@ -132,7 +132,8 @@ pub struct Env<'a> {
     pub selectors: [u16; 6],
 }
 
-/// Translation policy: what the vCPU wants instrumented. A change flushes the cache.
+/// Translation policy: what the vCPU wants instrumented. Hook and trap changes drop the affected
+/// translations; any other change flushes the cache.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     /// Emit budget and stop checks at every block entry.

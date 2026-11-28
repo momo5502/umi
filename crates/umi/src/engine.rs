@@ -1296,16 +1296,22 @@ impl Vcpu {
     fn invalidate_local(&mut self, lo: u64, hi: u64) {
         let first = lo & !(PAGE - 1);
         let hi = hi.max(lo + 1);
-        let pages: Vec<u64> = if (hi - first) / PAGE > self.page_blocks.len() as u64 {
+        if (hi - first) / PAGE > self.page_blocks.len() as u64 {
             // A range wider than what is cached: visit the cached pages instead of the range's.
-            self.page_blocks.keys().copied().filter(|&p| p >= first && p < hi).collect()
-        } else {
-            (first..hi).step_by(PAGE as usize).collect()
-        };
-        for page in pages {
+            let pages: Vec<u64> = self.page_blocks.keys().copied().filter(|&p| p >= first && p < hi).collect();
+            for page in pages {
+                for id in self.page_blocks.remove(&page).unwrap_or_default() {
+                    self.kill_block(id);
+                }
+            }
+            return;
+        }
+        let mut page = first;
+        while page < hi {
             for id in self.page_blocks.remove(&page).unwrap_or_default() {
                 self.kill_block(id);
             }
+            page += PAGE;
         }
     }
 

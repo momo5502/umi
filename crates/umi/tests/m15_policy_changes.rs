@@ -17,6 +17,15 @@ fn guest(base: u64, f: impl FnOnce(&mut CodeAssembler)) -> (Arc<Engine>, Vcpu) {
     (e, cpu)
 }
 
+/// `mov eax, 7; syscall` at `at`, on a page of its own.
+fn unrelated_block(e: &Engine, at: u64) -> u64 {
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(eax, 7).unwrap();
+    a.syscall().unwrap();
+    e.write(at, &a.assemble(at).unwrap()).unwrap();
+    at
+}
+
 fn run_from(cpu: &mut Vcpu, pc: u64) -> Exit {
     cpu.state_mut().rip = pc;
     cpu.run()
@@ -30,8 +39,11 @@ fn hooks_added_and_removed_on_a_warm_cache() {
         a.add(eax, 2).unwrap();
         a.syscall().unwrap();
     });
+    let other = unrelated_block(&_e, base + 0x2000);
     assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    assert!(matches!(run_from(&mut cpu, other), Exit::Syscall { .. }));
     let flushes = cpu.stats.cache_flushes;
+    let translated = cpu.stats.blocks_translated;
     // A hook on the second instruction of an already translated block.
     let h = cpu.add_exec_hook(base + 5, base + 6);
     assert_eq!(run_from(&mut cpu, base), Exit::Hook { pc: base + 5 });
@@ -39,6 +51,10 @@ fn hooks_added_and_removed_on_a_warm_cache() {
     assert_eq!(cpu.state().gpr[reg::RAX], 3);
     cpu.remove_exec_hook(h);
     assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }), "a removed hook no longer fires");
+    let before = cpu.stats.blocks_translated;
+    assert!(matches!(run_from(&mut cpu, other), Exit::Syscall { .. }));
+    assert_eq!(cpu.stats.blocks_translated, before, "the unrelated block stayed translated");
+    assert!(cpu.stats.blocks_translated > translated);
     // A large range (a whole image section) behaves the same.
     let h = cpu.add_exec_hook(base, base + 0x4000_0000);
     assert_eq!(run_from(&mut cpu, base), Exit::Hook { pc: base });
@@ -56,10 +72,15 @@ fn traps_toggled_on_a_warm_cache() {
         a.mov(ecx, 5).unwrap();
         a.syscall().unwrap();
     });
+    let other = unrelated_block(&_e, base + 0x2000);
     assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    assert!(matches!(run_from(&mut cpu, other), Exit::Syscall { .. }));
     let flushes = cpu.stats.cache_flushes;
     cpu.set_trap(TrapInsn::Cpuid, true);
     assert!(matches!(run_from(&mut cpu, base), Exit::Trap { insn: TrapInsn::Cpuid, .. }));
+    let before = cpu.stats.blocks_translated;
+    assert!(matches!(run_from(&mut cpu, other), Exit::Syscall { .. }));
+    assert_eq!(cpu.stats.blocks_translated, before, "the block without cpuid stayed translated");
     cpu.set_trap(TrapInsn::Cpuid, false);
     assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
     assert_eq!(cpu.stats.cache_flushes, flushes, "trap changes don't flush the cache");
