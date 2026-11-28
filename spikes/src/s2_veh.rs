@@ -94,8 +94,8 @@ pub fn run() -> bool {
         let (_, l) = mem.emit_labels(&mut a, &[fl, after]);
         let (fault_ip, after_ip) = (l[0], l[1]);
 
-        for i in 0..16 {
-            ctx.gpr[i] = pattern(i);
+        for (i, g) in ctx.gpr.iter_mut().enumerate() {
+            *g = pattern(i);
         }
         ctx.gpr[4] = stack;
         ctx.gpr[13] = 0; // r13: null base for the AV, zero divisor for #DE
@@ -132,9 +132,9 @@ pub fn run() -> bool {
             t1 - t0
         );
         if !regs_ok {
-            for i in 0..16 {
-                if ctx.gpr[i] != expected[i] {
-                    println!("      {} = {:#x}, expected {:#x}", GPR_NAMES[i], ctx.gpr[i], expected[i]);
+            for ((name, got), want) in GPR_NAMES.iter().zip(ctx.gpr).zip(expected) {
+                if got != want {
+                    println!("      {name} = {got:#x}, expected {want:#x}");
                 }
             }
         }

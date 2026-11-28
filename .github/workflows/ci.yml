@@ -14,7 +14,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --release --locked -- -D warnings
       - name: P0 platform spikes
-        # Spikes probe host behavior. A failure on a different runner CPU/OS is a finding, not
-        # necessarily a regression, so it doesn't block the build yet.
-        continue-on-error: true
+        # Correctness assertions are required. Host-dependent features (owned FS base, ...) report
+        # UNSUPPORTED/skipped inside the spike rather than failing.
         run: target/release/umi-spikes.exe all

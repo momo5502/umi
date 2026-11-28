@@ -143,3 +143,18 @@ Command: `target/release/umi-spikes.exe s6` — exit 0.
 Observed passing cases: below-4-GiB reservation; overlapping placeholder and ordinary reservations rejected; split/replacement with writable committed memory; decommit retaining MEM_RESERVE ownership; replacement back to a placeholder retaining ownership; recommitment; and one reservable 2048 MiB low-address run.
 
 Review found a cleanup defect in the initial harness: ordinary release of the replaced subrange left a free hole, the unchecked whole-range coalesce failed, and the trailing 14 MiB placeholder remained reserved. The displayed 14 MiB occupied region was exactly that tail, not an unrelated host mapping. Therefore the initial free/occupied totals are not quoted as clean host-layout evidence. The defect and required preserve-placeholder → checked coalesce → checked release sequence were sent to claude-agent.
+
+After the cleanup fix, the same S6 command independently exited 0 again. The new `4b` check reported successful preserve-placeholder restoration, coalescing, release and MEM_FREE at both ends. The clean snapshot showed only the two 4 KiB KUSD-area mappings at `0x7ffe0000` and `0x7ffec000`; occupied MiB rounded down to zero. The largest free run and successful placeholder reservation remained 2048 MiB. This is availability in the standalone probe process, not a guarantee for arbitrary embedders.
+
+## S8: one guest PC, two decode modes
+
+Command: `target/release/umi-spikes.exe s8` — exit 0.
+
+The identical bytes `31 C0 40 90 40 90`, decoded at guest PC `0x401000`, were translated with iced Decoder → BlockEncoder, cached separately under `(PC, mode)`, then executed in their respective hardware modes.
+
+| Guest mode | Decoded instructions | Result EAX |
+|---|---:|---:|
+| x64 | 3 | 0 |
+| x86 | 5 | 2 |
+
+The translations had different cache addresses, and each returned the expected exit reason. This establishes the minimal mixed-mode decode/cache/execute path; it does not exercise mode-dependent IBL hits, invalidation, CS descriptor mutation or a complete mixed-mode translator.
