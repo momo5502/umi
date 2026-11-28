@@ -99,7 +99,13 @@ fn partial_release_keeps_the_rest() {
     e.release(base + 0x1_0000, 0x1_0000);
     assert!(e.owns(base));
     assert!(e.owns(base + 0x2_0000));
-    assert!(!e.owns(base + 0x1_0000));
+    // The released part can be reserved and mapped again; the host gets the space back only once
+    // all of the reservation is released.
+    e.reserve(base + 0x1_0000, 0x1_0000).unwrap();
+    e.map(base + 0x1_0000, PAGE, Prot::RW).unwrap();
+    e.unmap_range(base + 0x1_0000, PAGE).unwrap();
+    e.release(base, 0x4_0000);
+    assert!(!e.owns(base) && !e.owns(base + 0x2_0000));
 }
 
 #[test]
@@ -122,4 +128,21 @@ fn guest_code_on_a_split_mapping_is_invalidated() {
         matches!(cpu.run(), Exit::Fault { fault: Fault::Access { access: Access::Execute, .. }, .. }),
         "a translation of a page that lost execute permission must not run"
     );
+}
+
+#[test]
+fn host_accesses_span_adjacent_mappings_and_ignore_guest_protection() {
+    let e = Engine::new().unwrap();
+    let base = 0x0BE0_0000;
+    // An image-like layout: header R, code RX, data no-access.
+    e.map(base, PAGE, Prot::R).unwrap();
+    e.map(base + PAGE, PAGE, Prot::RX).unwrap();
+    e.map(base + 2 * PAGE, PAGE, Prot::NONE).unwrap();
+    let data: Vec<u8> = (0..3 * PAGE).map(|i| i as u8).collect();
+    e.write(base, &data).unwrap();
+    let mut out = vec![0u8; data.len()];
+    e.read(base, &mut out).unwrap();
+    assert_eq!(out, data);
+    // A hole still fails.
+    assert!(e.read(base + 2 * PAGE, &mut vec![0u8; 2 * PAGE as usize]).is_err());
 }

@@ -61,10 +61,8 @@ impl Space {
                     continue;
                 }
             }
-            // One granule per reservation: Windows can only release whole reservations, and
-            // guests free arbitrary granule ranges.
-            let gap_end = p + GRANULE;
-            let got = unsafe { VirtualAlloc(p as *const _, GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) };
+            let gap_end = self.res.range(p..).next().map_or(hi, |(&b, _)| b.min(hi));
+            let got = unsafe { VirtualAlloc(p as *const _, (gap_end - p) as usize, MEM_RESERVE, PAGE_NOACCESS) };
             if got as u64 != p {
                 let err = last_error();
                 if !got.is_null() {
@@ -110,7 +108,9 @@ impl Space {
     }
 
     /// Drop guest reservations inside `[addr, addr+size)` and release host reservations that are
-    /// left without pages or pins.
+    /// left without pages or pins. Windows releases only whole host reservations, so one that is
+    /// still partly in use stays (and keeps its address space from the host) until all of it is
+    /// free.
     pub fn release_range(&mut self, addr: u64, size: u64) {
         let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
         let pins: Vec<(u64, u64)> = self.pins.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();

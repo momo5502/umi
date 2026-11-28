@@ -470,7 +470,7 @@ impl Engine {
             return Ok(());
         }
         let maps = self.maps.read().unwrap();
-        let (_, m) = Self::find(&maps, addr, data.len() as u64).ok_or(Error::NotMapped)?;
+        let pieces = Self::walk(&maps, addr, data.len() as u64).ok_or(Error::NotMapped)?;
         let page_lo = addr & !(PAGE - 1);
         let page_hi = (addr + data.len() as u64 + PAGE - 1) & !(PAGE - 1);
         {
@@ -479,16 +479,41 @@ impl Engine {
             let mut pages = self.code_pages.lock().unwrap();
             forget_pages(&mut pages, page_lo, page_hi);
             let space = self.space.lock().unwrap();
-            space.protect(page_lo, page_hi - page_lo, Prot::RW)?;
+            for &(a, n, _) in &pieces {
+                let (lo, hi) = (a & !(PAGE - 1), (a + n + PAGE - 1) & !(PAGE - 1));
+                space.protect(lo, hi - lo, Prot::RW)?;
+            }
             // SAFETY: mapped guest memory (held `maps`), host-writable now.
             unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
-            space.protect(page_lo, page_hi - page_lo, m.prot)?;
+            for &(a, n, prot) in &pieces {
+                let (lo, hi) = (a & !(PAGE - 1), (a + n + PAGE - 1) & !(PAGE - 1));
+                space.protect(lo, hi - lo, prot)?;
+            }
         }
         drop(maps);
-        if m.prot.contains(Prot::X) {
+        if pieces.iter().any(|&(_, _, prot)| prot.contains(Prot::X)) {
             self.invalidate(Some((addr, addr + data.len() as u64)), None);
         }
         Ok(())
+    }
+
+    /// The mappings covering `[addr, addr+len)` as (start, length, protection) pieces, or None if
+    /// any byte is unmapped. Unlike `pieces`, any number of them.
+    fn walk(maps: &BTreeMap<u64, Mapping>, addr: u64, len: u64) -> Option<Vec<(u64, u64, Prot)>> {
+        let end = addr.checked_add(len)?;
+        let mut out = Vec::new();
+        let mut a = addr;
+        while a < end {
+            let (&s, m) = maps.range(..=a).next_back()?;
+            let m_end = s + m.size;
+            if a >= m_end {
+                return None;
+            }
+            let e = end.min(m_end);
+            out.push((a, e - a, m.prot));
+            a = e;
+        }
+        Some(out)
     }
 
     /// Guest code in `range` (`None`: everything) changed. Every vCPU queues the range and drops
@@ -600,13 +625,31 @@ impl Engine {
 
     /// Read guest memory regardless of guest protection (it must not be PROT NONE).
     pub fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), Error> {
-        let maps = self.maps.read().unwrap();
-        let (_, m) = Self::find(&maps, addr, out.len() as u64).ok_or(Error::NotMapped)?;
-        if m.prot == Prot::NONE {
-            return Err(Error::NotMapped);
+        if out.is_empty() {
+            return Ok(());
         }
-        // SAFETY: mapped (held `maps`) and host-readable.
+        let maps = self.maps.read().unwrap();
+        let pieces = Self::walk(&maps, addr, out.len() as u64).ok_or(Error::NotMapped)?;
+        let hidden = |p: Prot| !p.contains(Prot::R);
+        if !pieces.iter().any(|&(_, _, p)| hidden(p)) {
+            // SAFETY: mapped (held `maps`) and host-readable.
+            unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
+            return Ok(());
+        }
+        // Guest-unreadable pieces (no-access, execute-only) are made host-readable for the copy,
+        // under `space` so no protection change interleaves.
+        let space = self.space.lock().unwrap();
+        let span = |a: u64, n: u64| (a & !(PAGE - 1), ((a + n + PAGE - 1) & !(PAGE - 1)) - (a & !(PAGE - 1)));
+        for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
+            let (lo, size) = span(a, n);
+            space.protect(lo, size, p | Prot::R)?;
+        }
+        // SAFETY: mapped (held `maps`) and host-readable now.
         unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
+        for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
+            let (lo, size) = span(a, n);
+            space.protect(lo, size, p)?;
+        }
         Ok(())
     }
 }
@@ -667,7 +710,7 @@ struct Temp {
 
 /// Identifies an execution hook (see `Vcpu::add_exec_hook`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HookId(u64);
+pub struct HookId(pub u64);
 
 /// Requests a stop of a vCPU from any thread. A running vCPU notices it at its next block entry
 /// when it is in controlled mode (`Vcpu::set_stoppable(true)`, or a budget is set); otherwise at its
@@ -765,6 +808,12 @@ impl StopHandle {
         let _ = &self.region;
         // SAFETY: see above.
         unsafe { (*(self.flag as *const AtomicU64)).store(1, Ordering::Release) };
+    }
+
+    /// Withdraw a stop request that no run has consumed yet (e.g. one made while the vCPU was idle).
+    pub fn clear(&self) {
+        // SAFETY: see above.
+        unsafe { (*(self.flag as *const AtomicU64)).store(0, Ordering::Release) };
     }
 }
 
