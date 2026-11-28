@@ -79,6 +79,7 @@ For x86 guest code, select `cpu.set_mode(umi::Mode::X86)` and use 32-bit instruc
 - [Architecture and tradeoffs](docs/ARCHITECTURE.md)
 - [Implementation plan](PLAN.md)
 - [Independent platform results](docs/spike-results.md)
+- [End-to-end benchmark sample](docs/benchmarks.md)
 
 Umi is independent of sogen; integration is deferred until the standalone engine is ready. Binary loading, guest syscall implementations and guest exception dispatch remain embedder responsibilities.
 

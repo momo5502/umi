@@ -297,6 +297,17 @@ struct Temp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HookId(u64);
 
+impl HookId {
+    /// The id as a plain integer (for FFI). Never 0.
+    pub fn to_raw(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_raw(raw: u64) -> Self {
+        HookId(raw)
+    }
+}
+
 /// Requests a stop of a vCPU from any thread. A running vCPU notices it at its next block entry
 /// when it is in controlled mode (`Vcpu::set_stoppable(true)`, or a budget is set); otherwise at its
 /// next return to the dispatcher.

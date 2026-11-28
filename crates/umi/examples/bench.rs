@@ -149,7 +149,12 @@ fn main() {
     let (c, cv) = time(|| run_sort(&mut r));
     let (w, wv) = best(|| run_sort(&mut r), 5);
     assert_eq!((nv, cv), (wv, wv));
+    // Untimed: the guest-sorted buffer must equal a natively sorted reference element for element.
+    let mut reference = data.clone();
+    reference.sort_unstable();
+    assert!(buf == reference, "guest sort result differs from the native reference");
     report("sort 1M u32 (branches)", n, c, w);
+    println!("  (sort timings include copying the 4 MiB input; 'cold' = first call on an existing vCPU)");
 
     // FNV hash over 256 KiB x 16: a straight-line inner loop.
     let bytes: Vec<u8> = data.iter().take(1 << 16).flat_map(|v| v.to_le_bytes()).collect();

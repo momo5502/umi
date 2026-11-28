@@ -13,6 +13,9 @@ jobs:
         run: cargo build --workspace --release --locked
       - name: Tests
         run: cargo test --workspace --release --locked
+      - name: C++ API smoke test
+        shell: cmd
+        run: crates\umi-capi\tests\cpp\build.bat
       - name: Clippy
         run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
       - name: P0 platform spikes

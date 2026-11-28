@@ -65,7 +65,7 @@ doc is updated with the results.
       translation (M5). Open: per-page invalidation with unlinking, thrash/check mode, epoch reclaim
       for multi-vCPU.
 - [x] Hooks: exec address/range, global per-instruction, removal at the hook exit; exact budget; async stop (M4).
-- [ ] C ABI + C++ header.
+- [x] C ABI + C++ header: `crates/umi-capi` (umi.dll / umi.lib, include/umi.h, include/umi.hpp), C++ smoke test in CI.
 - [ ] Runner + test suite: raw code blobs for x64 and x86, differential testing against native execution
       where possible.
 
