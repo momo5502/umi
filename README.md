@@ -6,7 +6,9 @@ The design combines a DynamoRIO-style execution model with an embeddable CPU int
 
 ## Status
 
-The Windows x64 platform proofs are implemented. They exercise x86-32 and x86-64 execution in the same process, mode transitions, exception capture and retry, register preservation, indirect-branch lookup and identity-memory reservations. The reusable translator and public execution API are **in progress (P1 M1)**; the spike runner is not a general executable loader.
+The initial x64 translator and Rust execution API are implemented (P1 M1): native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. The Windows platform proofs also exercise x86-32/x64 transitions, register preservation and identity-memory reservations.
+
+Guest x86-32 execution in the reusable engine, segment virtualization, guest-store self-modifying code, hooks and budgets are not implemented yet. Far RIP-relative operands report `Exit::Unsupported`. The spike runner is not a general executable loader.
 
 Windows x64 is the first host target. Linux and FreeBSD are planned. Rust and iced-x86 provide the implementation foundation; a C ABI and C++ interface are planned.
 
@@ -39,6 +41,28 @@ cargo run -p umi-spikes --release --locked -- all
 | `s8` | The same guest PC decoded and executed in both modes |
 
 Host capabilities affect which strategies are usable. These probes execute generated machine code and install exception handlers; run them in a disposable process. QBDI is an optional benchmark dependency, not a dependency of Umi's runtime.
+
+## Minimal x64 guest
+
+```rust
+use umi::{reg, Engine, Exit, Prot, Vcpu};
+
+let engine = Engine::new().unwrap();
+let code = 0x0040_0000;
+let stack = 0x0042_0000;
+engine.map(code, 0x1_0000, Prot::RX).unwrap();
+engine.map(stack, 0x1_0000, Prot::RW).unwrap();
+// mov rax, 42; syscall
+engine.write(code, &[0x48, 0xc7, 0xc0, 42, 0, 0, 0, 0x0f, 0x05]).unwrap();
+
+let mut cpu = Vcpu::new(&engine).unwrap();
+cpu.state_mut().rip = code;
+cpu.state_mut().gpr[reg::RSP] = stack + 0xff00;
+assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+assert_eq!(cpu.state().gpr[reg::RAX], 42);
+```
+
+`run()` returns to the embedder; it does not execute a host syscall for the guest. Unsupported instructions return `Exit::Unsupported` before executing that instruction. The current low-address cache limits RIP-relative reach, so this example deliberately uses low guest addresses.
 
 ## Execution contract
 

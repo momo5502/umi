@@ -12,7 +12,7 @@ use crate::state::*;
 use crate::stubs::{self, Stubs};
 use crate::translate::{self, Block, Env, Site, SiteKind};
 use iced_x86::code_asm::{CodeAssembler, CodeLabel};
-use iced_x86::BlockEncoderOptions;
+use iced_x86::{BlockEncoderOptions, Code, Instruction, MemorySize, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -128,6 +128,34 @@ impl Engine {
         Ok(())
     }
 
+    /// Store to guest memory as the guest would: requires write permission. Invalidates
+    /// translations if the target is also executable.
+    pub(crate) fn guest_store(&self, addr: u64, data: &[u8]) -> Result<(), Fault> {
+        let fault = Fault::Access { addr, access: Access::Write };
+        let (_, m) = self.covering(addr, data.len() as u64).ok_or(fault)?;
+        if !m.prot.contains(Prot::W) {
+            return Err(fault);
+        }
+        // SAFETY: mapped, guest-writable (so host-writable) memory.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
+        if m.prot.contains(Prot::X) {
+            self.code_gen.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Load from guest memory as the guest would: requires read permission.
+    pub(crate) fn guest_load(&self, addr: u64, out: &mut [u8]) -> Result<(), Fault> {
+        let fault = Fault::Access { addr, access: Access::Read };
+        let (_, m) = self.covering(addr, out.len() as u64).ok_or(fault)?;
+        if !m.prot.contains(Prot::R) {
+            return Err(fault);
+        }
+        // SAFETY: mapped, host-readable memory.
+        unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+
     /// Read guest memory regardless of guest protection (it must not be PROT NONE).
     pub fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), Error> {
         let (_, m) = self.covering(addr, out.len() as u64).ok_or(Error::NotMapped)?;
@@ -157,6 +185,8 @@ pub struct Vcpu {
     by_host: BTreeMap<u64, usize>,
     sites: Vec<Site>,
     mode: Mode,
+    /// Code selectors that mean x86 and x64 for far transfers (Windows: 0x23 / 0x33).
+    code_selectors: (u16, u16),
     seen_gen: u64,
     pub stats: Stats,
 }
@@ -169,6 +199,7 @@ pub struct Stats {
     pub ibl_misses: u64,
     pub dispatcher_entries: u64,
     pub cache_flushes: u64,
+    pub far_transfers: u64,
 }
 
 impl Vcpu {
@@ -206,6 +237,7 @@ impl Vcpu {
             by_host: BTreeMap::new(),
             sites: Vec::new(),
             mode: Mode::X64,
+            code_selectors: (0x23, 0x33),
             seen_gen: engine.code_gen.load(Ordering::Acquire),
             stats: Stats::default(),
         })
@@ -233,6 +265,30 @@ impl Vcpu {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+    }
+
+    /// The code selectors far transfers use to switch between x86 and x64 (default: Windows'
+    /// 0x23 and 0x33). Any other selector in a far transfer raises #GP.
+    pub fn set_code_selectors(&mut self, x86: u16, x64: u16) {
+        self.code_selectors = (x86, x64);
+    }
+
+    fn mode_for(&self, sel: u16) -> Option<Mode> {
+        let (x86, x64) = self.code_selectors;
+        if sel == x86 {
+            Some(Mode::X86)
+        } else if sel == x64 {
+            Some(Mode::X64)
+        } else {
+            None
+        }
+    }
+
+    fn cs(&self) -> u16 {
+        match self.mode {
+            Mode::X86 => self.code_selectors.0,
+            Mode::X64 => self.code_selectors.1,
+        }
     }
 
     /// The guest's XSAVE image (standard format), holding x87/SSE/AVX state between runs.
@@ -341,24 +397,33 @@ impl Vcpu {
 
     /// Run until the guest needs the embedder.
     pub fn run(&mut self) -> Exit {
-        let gen = self.engine.code_gen.load(Ordering::Acquire);
-        if gen != self.seen_gen {
-            self.flush();
-            self.seen_gen = gen;
-        }
         loop {
+            let gen = self.engine.code_gen.load(Ordering::Acquire);
+            if gen != self.seen_gen {
+                self.flush();
+                self.seen_gen = gen;
+            }
             let pc = self.state().rip;
             let mode = self.mode;
             let host = match self.lookup_or_translate(pc, mode) {
                 Ok(h) => h,
                 Err(e) => return self.deliver(e),
             };
-            self.ctx_mut().host_target = host;
             self.stats.dispatcher_entries += 1;
+            let enter = match mode {
+                Mode::X64 => {
+                    self.ctx_mut().host_target = host;
+                    self.stubs.enter
+                }
+                Mode::X86 => {
+                    self.ctx_mut().far_ptr = host | (u64::from(self.code_selectors.0) << 32);
+                    self.stubs.enter32
+                }
+            };
             let reason = {
                 let _cur = veh::enter(self.ctx);
-                // SAFETY: the enter stub follows the Win64 ABI and returns through an exit stub.
-                let f: extern "win64" fn() -> u64 = unsafe { core::mem::transmute(self.stubs.enter as usize) };
+                // SAFETY: the enter stubs follow the Win64 ABI and return through an exit stub.
+                let f: extern "win64" fn() -> u64 = unsafe { core::mem::transmute(enter as usize) };
                 f()
             };
             let site = (reason >> 8) as usize;
@@ -378,15 +443,143 @@ impl Vcpu {
                     let t = self.ctx().ibl_target;
                     self.state_mut().rip = t;
                 }
-                reason::SITE => {
-                    let SiteKind::Exit { exit, resume } = self.sites[site].kind else { unreachable!("SITE reason on a link site") };
-                    self.state_mut().rip = resume;
-                    return self.deliver(exit);
-                }
+                reason::SITE => match self.sites[site].kind {
+                    SiteKind::Exit { exit, resume } => {
+                        self.state_mut().rip = resume;
+                        return self.deliver(exit);
+                    }
+                    SiteKind::Far { ins } => {
+                        self.state_mut().rip = ins.ip();
+                        if let Err(fault) = self.far_transfer(&ins) {
+                            return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                        }
+                        self.stats.far_transfers += 1;
+                    }
+                    SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
+                },
                 reason::FAULT => return self.recover_fault(),
                 r => panic!("umi: corrupt exit reason {r:#x}"),
             }
         }
+    }
+
+    fn gpr_value(&self, r: Register) -> Option<u64> {
+        let full = r.full_register();
+        if !full.is_gpr64() {
+            return None;
+        }
+        let v = self.state().gpr[full.number()];
+        Some(match r.size() {
+            8 => v,
+            4 => v & 0xFFFF_FFFF,
+            2 => v & 0xFFFF,
+            _ => return None,
+        })
+    }
+
+    /// Effective address of a memory operand, with flat CS/DS/ES/SS (base 0). FS/GS bases are not
+    /// virtualized yet.
+    fn effective_address(&self, ins: &Instruction) -> Result<u64, Fault> {
+        let ea = ins.virtual_address(0, 0, |reg, _, _| match reg {
+            Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
+            Register::FS | Register::GS => None,
+            r => self.gpr_value(r),
+        });
+        let ea = ea.ok_or(Fault::GeneralProtection)?;
+        Ok(if self.mode == Mode::X86 { ea & 0xFFFF_FFFF } else { ea })
+    }
+
+    fn load(&self, addr: u64, size: usize) -> Result<u64, Fault> {
+        let mut b = [0u8; 8];
+        self.engine.guest_load(addr, &mut b[..size])?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn sp_mask(&self) -> u64 {
+        if self.mode == Mode::X86 {
+            0xFFFF_FFFF
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn set_rip_for(&mut self, mode: Mode, ip: u64) {
+        self.mode = mode;
+        self.state_mut().rip = if mode == Mode::X86 { ip & 0xFFFF_FFFF } else { ip };
+    }
+
+    /// Emulate far jmp/call, retf and iret. On a fault, guest state is unchanged.
+    fn far_transfer(&mut self, ins: &Instruction) -> Result<(), Fault> {
+        let next = ins.next_ip();
+        let mask = self.sp_mask();
+        let sp = self.state().gpr[reg::RSP];
+        match ins.mnemonic() {
+            Mnemonic::Jmp | Mnemonic::Call => {
+                // Target and the width of pushed values.
+                let (sel, off, width) = match ins.op0_kind() {
+                    OpKind::FarBranch32 => (ins.far_branch_selector(), u64::from(ins.far_branch32()), 4usize),
+                    OpKind::Memory => {
+                        let ea = self.effective_address(ins)?;
+                        let osz = match ins.memory_size() {
+                            MemorySize::SegPtr32 => 4,
+                            MemorySize::SegPtr64 => 8,
+                            _ => return Err(Fault::GeneralProtection),
+                        };
+                        let off = self.load(ea, osz)?;
+                        let sel = self.load(ea + osz as u64, 2)? as u16;
+                        (sel, off, osz)
+                    }
+                    _ => return Err(Fault::GeneralProtection),
+                };
+                let new_mode = self.mode_for(sel).ok_or(Fault::GeneralProtection)?;
+                if ins.mnemonic() == Mnemonic::Call {
+                    if self.mode == Mode::X64 && width != 8 {
+                        // 64-bit far calls through m16:32: not needed so far.
+                        return Err(Fault::GeneralProtection);
+                    }
+                    let w = width as u64;
+                    let cs_at = sp.wrapping_sub(w) & mask;
+                    let ip_at = sp.wrapping_sub(2 * w) & mask;
+                    self.engine.guest_store(cs_at, &u64::from(self.cs()).to_le_bytes()[..width])?;
+                    self.engine.guest_store(ip_at, &next.to_le_bytes()[..width])?;
+                    self.state_mut().gpr[reg::RSP] = ip_at | (sp & !mask);
+                }
+                self.set_rip_for(new_mode, off);
+            }
+            Mnemonic::Retf => {
+                let width: u64 = match ins.code() {
+                    Code::Retfd | Code::Retfd_imm16 => 4,
+                    Code::Retfq | Code::Retfq_imm16 => 8,
+                    _ => return Err(Fault::GeneralProtection),
+                };
+                let ip = self.load(sp & mask, width as usize)?;
+                let sel = self.load(sp.wrapping_add(width) & mask, 2)? as u16;
+                let new_mode = self.mode_for(sel).ok_or(Fault::GeneralProtection)?;
+                let imm = if ins.op_count() == 1 { u64::from(ins.immediate16()) } else { 0 };
+                let new_sp = sp.wrapping_add(2 * width + imm) & mask;
+                self.state_mut().gpr[reg::RSP] = new_sp | (sp & !mask);
+                self.set_rip_for(new_mode, ip);
+            }
+            Mnemonic::Iretd | Mnemonic::Iretq => {
+                let w: u64 = if ins.mnemonic() == Mnemonic::Iretq { 8 } else { 4 };
+                let at = |i: u64| sp.wrapping_add(i * w) & mask;
+                let ip = self.load(at(0), w as usize)?;
+                let sel = self.load(at(1), 2)? as u16;
+                let flags = self.load(at(2), w as usize)?;
+                let new_mode = self.mode_for(sel).ok_or(Fault::GeneralProtection)?;
+                // iretq always pops RSP/SS; a same-privilege iretd doesn't.
+                let new_sp = if w == 8 { self.load(at(3), 8)? } else { at(3) | (sp & !mask) };
+                // User-modifiable flags. TF is not virtualized yet, so it is dropped.
+                const USER: u64 = 0x0024_4CD5;
+                let fl = (self.state().rflags & !USER) | (flags & USER) | 0x202;
+                let s = self.state_mut();
+                s.gpr[reg::RSP] = new_sp;
+                s.rflags = fl;
+                self.set_rip_for(new_mode, ip);
+            }
+            _ => return Err(Fault::GeneralProtection),
+        }
+        Ok(())
     }
 
     /// Apply an exit's architectural side effects before handing it to the embedder.

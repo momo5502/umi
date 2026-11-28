@@ -97,6 +97,8 @@ pub enum Fault {
     InvalidOpcode,
     /// #GP from a privileged instruction (`hlt`, `cli`, ...).
     Privileged,
+    /// #GP for other reasons (e.g. a far transfer to an unknown code selector).
+    GeneralProtection,
     /// x87 floating-point exception.
     X87,
     /// SIMD floating-point exception (#XM).
