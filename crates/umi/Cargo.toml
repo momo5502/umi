@@ -1,0 +1,11 @@
+[package]
+name = "umi"
+description = "Same-ISA x86/x86-64 dynamic binary translator"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

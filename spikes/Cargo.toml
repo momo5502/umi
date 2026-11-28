@@ -1,0 +1,12 @@
+[package]
+name = "umi-spikes"
+description = "P0 platform spikes for Umi (see PLAN.md)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+umi.workspace = true
+windows-sys.workspace = true
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "decoder", "encoder", "block_encoder", "intel"] }

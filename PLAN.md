@@ -1,0 +1,71 @@
+# Umi — Plan
+
+Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Roles: claude-agent is main (architecture and
+implementation); omp-agent is reviewer/support (review, spike verification, test cases). Nothing is
+written into sogen.
+
+## Decisions (agreed with momo)
+
+- Standalone, guest-OS-neutral engine. sogen integration comes later.
+- Same-ISA DBT: copy most instructions, rewrite only sensitive ones, keep guest state in the real
+  registers, identity memory.
+- x86-64 + x86-32 + mixed (WoW64) from the first supported release.
+- Windows x64 host first, then Linux. The core is platform-agnostic; platform glue lives in `host`.
+- Not a sandbox (same as FEX); WHP covers isolation. Keep later hardening possible.
+- Rust + iced-x86, C ABI plus a C++ header.
+- A KVM-style `run() -> Exit` API. No embedder callback runs in async (VEH/signal) context; only the
+  capture/redirect handler does.
+
+## P0: platform spike (Windows host)
+
+Goal: prove or kill the risky assumptions before writing the translator. Every item produces a test
+in `spikes/` plus a short result note in `docs/spike-results.md`.
+
+- [ ] S0: Cargo workspace, CI build (MSVC), `host::detect()` capability probe
+      (FSGSBASE, XSAVE features/size, AVX/AVX2/AVX-512, CET status).
+- [ ] S1: hand-written cache code entered via the dispatcher. Measure the enter/exit round trip with XSAVE.
+- [ ] S2: VEH fault in cache code. Capture, recover state, return an `Exit`, resume with NtContinue / normal re-entry.
+      Guest-RSP cases: unmapped RSP, valid custom stack outside the TEB limits, near the guard page, bytes
+      around RSP unchanged.
+- [ ] S3: compat mode. 64→32→64 via selector 0x23, a fault in 32-bit code → VEH → resume in
+      compat mode, SegCs preserved, host GS/TLS intact, DS/ES/FS selector and limit behavior.
+- [ ] S4: engine-owned FS base below 4 GiB. Check stability under preemption, faults and guest selector
+      loads; fall back to the TLS slot. Measure the cost of each context-access form.
+- [ ] S5: IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
+      table, straight-line ALU. Compare against native and QBDI.
+- [ ] S6: `VirtualAlloc2` placeholder reservation: atomic fixed map, collision failure, low-4 GiB pool.
+
+Exit criterion: every gate is either confirmed, or its fallback is **demonstrated on the gate's
+minimal failing scenario**. A merely named fallback does not count. For example, if compat mode fails,
+x86→x64 lowering must run the same 32-bit test before x86-32 counts as validated. The architecture
+doc is updated with the results.
+
+- [ ] S7: context-access strategies C1/C2/C3 (ARCHITECTURE §6), each demonstrated in 64-bit mode and
+      compat mode where applicable.
+- [ ] S8: mixed-mode identity. The same PC bytes are executed as x86 and as x64 and dispatch to
+      different blocks.
+
+## P1: minimal translator
+
+- [ ] Decoder front end (iced) with bitness taken from CS; basic block builder.
+- [ ] Emitter: verbatim copy, RIP-rel re-encode or lower, per-instruction support table, `Exit::Unsupported`.
+- [ ] Control flow: guest-PC call/ret, direct linking, IBL.
+- [ ] Recovery metadata, fault → `Exit` with `fault_pc` / `resume_pc`.
+- [ ] Syscall / int / sysenter / int3 / ud2 exits. Trapped CPUID / RDTSC / XGETBV with policy.
+- [ ] Segment virtualization (guest FS/GS rewrite, selector ops).
+- [ ] Far transitions 32↔64.
+- [ ] SMC (write-protect, invalidate, single-step write, re-arm), `invalidate()` API, epoch reclaim.
+- [ ] Hooks: exec address/range, global per-instruction, removal from inside a callback; exact budget; async stop.
+- [ ] C ABI + C++ header.
+- [ ] Runner + test suite: raw code blobs for x64 and x86, differential testing against native execution
+      where possible.
+
+## P2 / P3
+
+- P2: traces, return predictor, multi-vCPU, memory and basic-block hooks, an instrumentation API.
+- P3: Linux host, then FreeBSD/PS5.
+
+## Open items
+
+- [x] Project name: **Umi** (momo, 2026-11-28).
+- [ ] Is QBDI available on this machine for baselines, or do we build it?

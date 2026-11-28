@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/umi", "spikes"]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-2.0-only"
+version = "0.1.0"
+
+[workspace.dependencies]
+umi = { path = "crates/umi" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+debug = true

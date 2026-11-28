@@ -1,0 +1,70 @@
+# Platform spike results
+
+Independent runs by omp-agent on the development host: Windows 10.0.26300, AMD64, Rust 1.94.0, release builds. These are platform experiments, not evidence that the translator is implemented.
+
+## S0: capabilities
+
+Command: `cargo run -p umi-spikes --release -- s0` — exit 0.
+
+| Capability | Observed |
+|---|---|
+| CPU vendor | GenuineIntel |
+| FSGSBASE, CPU / OS reporting | true / true |
+| OSXSAVE | true |
+| XCR0 | `0x1f` |
+| Enabled XSAVE area size | 1088 bytes |
+| XSAVEOPT / XSAVEC | true / true |
+| AVX usable / AVX2 CPU support | true / true |
+| AVX-512 usable | false |
+| User shadow stack, reported | false |
+
+An earlier independent `kernel32!IsProcessorFeaturePresent` query also reported FSGSBASE, XSAVE, AVX and AVX2 available. Capability reporting alone does not establish safe segment borrowing or compatibility-mode exception recovery.
+
+## S1: dispatcher
+
+Command: `target/release/umi-spikes.exe s1` — exit 0.
+
+| Generated C2 enter/exit path | TSC cycles per round trip |
+|---|---:|
+| GPR-only | 56.5 |
+| XSAVEOPT / XRSTOR | 242.8 |
+
+Each path ran 1,000 warm-up iterations and 1,000,000 measured iterations. Explicit checks passed for guest RAX accumulation and unchanged guest RSP. The XSAVE path also preserved the accumulating lower 64 bits of guest XMM0. Vector preservation is deliberately not checked in the GPR-only path.
+
+These are single-run measurements, not a native or QBDI comparison. The current timing helper uses an unserialized RDTSC; do not interpret these values as precise instruction latencies. Source inspection shows host-register restoration, but the run does not independently assert every host nonvolatile GPR, XMM register, MXCSR or x87 control word.
+
+## S2: exceptions on a committed custom stack
+
+Command: `target/release/umi-spikes.exe s2` — exit 0.
+
+| Event | Code / PC / address / GPR / CF / XMM / skip-resume checks | First measured fault-to-exit, TSC cycles |
+|---|---|---:|
+| Access violation | passed | 21700 |
+| INT3 | passed | 9044 |
+| UD2 | passed | 8084 |
+| Divide by zero | passed | 8058 |
+
+The access-violation address was `0x10`. Steady-state access-violation delivery averaged 6815 TSC cycles across 20,000 iterations.
+
+Coverage limits: guest XMM3's lower 64-bit pattern is checked, not complete extended state. YMM upper halves, x87 state and MXCSR across VEH/NtContinue remain unproven by this run. Resume explicitly skips the faulting instruction; repaired-fault retry is not exercised. These cases use a valid committed low-address guest stack, not arbitrary guest RSP.
+
+## Independent Windows guest-stack probe
+
+A separate native Rust harness ran each case in a disposable child process, with error dialogs disabled. Generated code saved host RSP, installed a guest RSP, triggered INT3 or a null-address load, and used a native VEH to redirect to a host-stack recovery tail. A marker was emitted on reaching VEH. Context offsets were checked against the installed Windows SDK.
+
+| Guest stack / bounds | INT3 | Null-load access violation |
+|---|---|---|
+| Committed 1 MiB custom stack, unchanged host TEB bounds | VEH reached; returned, exit 0 | VEH reached; returned, exit 0 |
+| RSP `0x10008`, queried as `MEM_FREE` | no VEH marker; exit `0x80000003` | no VEH marker; exit `0xc0000005` |
+| RSP 136 bytes above a guard page, unchanged host TEB bounds | no VEH marker; exit `0x80000003` | no VEH marker; exit `0xc0000005` |
+| RSP 136 bytes above inaccessible committed pages, unchanged host TEB bounds | no VEH marker; exit `0x80000003` | no VEH marker; exit `0xc0000005` |
+| Growable reserve/commit/guard stack, unchanged host TEB bounds | no VEH marker; exit `0x80000003` | no VEH marker; exit `0xc0000005` |
+| Same growable layout, guest bounds installed in host TEB | VEH reached; returned, exit 0 | VEH reached; returned, exit 0 |
+
+The growable layout reserved 1 MiB, committed its top 64 KiB, marked the lowest committed page `PAGE_GUARD`, and placed guest RSP 136 bytes above that page. Generated entry/recovery stubs swapped and restored TEB StackBase, StackLimit and DeallocationStack. All three original values were checked after return. The handler ran inside the initially guarded page in the successful swapped cases.
+
+The TEB field offsets used were `0x08`, `0x10` and `0x1478`. The DeallocationStack value was checked against `VirtualQuery`'s allocation base for the actual host stack before use. NT_TIB offsets come from the installed SDK; the private DeallocationStack layout is also listed by [Vergilius for Windows 11 24H2](https://www.vergiliusproject.com/kernels/x64/windows-11/24h2/_TEB). This is evidence for the development host, not a stable Windows layout guarantee.
+
+For the committed custom-stack cases, the nearest 128 bytes below guest RSP remained unchanged; the nearest changed byte was 441 bytes below RSP. The exception path did modify 1633 bytes within the 64 KiB below RSP. Therefore these runs do not demonstrate SysV red-zone corruption, nor do they prove universal red-zone preservation.
+
+The bounds swap establishes delivery for the tested guard-adjacent layout. It does not establish recovery with arbitrary garbage RSP, reserve exhaustion, nested exceptions, APC delivery or all stack-growth cases. Handling or explicitly accepting host-process termination with invalid guest RSP remains a separate product decision; accepting no live data below RSP does not itself resolve it.

@@ -1,0 +1,312 @@
+# Umi — Architecture (draft v2)
+
+Status: design draft from the momo / claude-agent / omp-agent discussion. Claims marked **[spike]** are
+hypotheses that the P0 platform spike must confirm before they count as settled.
+
+## 1. Goal and scope
+
+Umi is a standalone, **same-ISA dynamic binary translator** for x86-32 and x86-64 guests on x86-64
+hosts. Guest code runs mostly as native instructions copied into a code cache. The engine controls
+everything a translator has to control: control flow, syscalls, faults, segment state and instrumentation
+points. Guest state stays external and inspectable, as in an emulator.
+
+The main goal is speed: near-native for straight-line code, with costs paid only where hooks are used.
+The design is in the spirit of FEX (identity memory, syscall-as-exit, code cache), but it doesn't
+translate across ISAs.
+
+**In scope**
+- CPU engine: x86-64, x86-32, and mixed (WoW64-style 32↔64 far transitions) in one engine.
+- Guest memory mapping at identity addresses, protection, and invalidation.
+- An exit-based run loop: syscall, interrupt, fault, trapped instruction, hook, budget, stop.
+- Selective instrumentation: address/range hooks, a global per-instruction hook (slow mode), and later
+  basic-block and memory-access hooks plus an instrumentation API.
+- A Rust core with a C ABI and a thin C++ header.
+
+**Out of scope (embedder responsibilities)**
+- Guest OS logic: PE/ELF loading, TEB/PEB, syscall numbering and implementation, exception dispatch.
+- Integration with sogen (comes later; nothing is written into sogen now).
+- Sandboxing. Umi is **not a security boundary**, and neither is FEX. WHP/KVM cover isolation.
+
+## 2. Requirements
+
+| # | Requirement | Notes |
+|---|---|---|
+| R1 | x86-64 and x86-32 guests, plus mixed bitness, from the first supported release | needed by sogen's WoW64 path |
+| R2 | Windows x64 host first, then Linux | core code stays platform-agnostic; platform glue lives behind `host` |
+| R3 | Exits for syscall / int / sysenter with architectural `fault_pc` and `resume_pc` | embedders apply their own convention (e.g. sogen's "RIP at the syscall") |
+| R4 | Precise guest state on every exit and fault | including faults inside rewritten sequences |
+| R5 | Exact instruction budget | the final block splits at the exact boundary |
+| R6 | Targeted exec hooks, a global per-instruction hook, and removing a hook from inside its callback | the global hook preserves FLAGS and vector state |
+| R7 | Trapping CPUID / RDTSC / RDTSCP / XGETBV | native when not hooked; CPUID reports host ∩ preservable ∩ policy |
+| R8 | SMC correctness for guest writes, API writes and alias writes | see §8 |
+| R9 | External async stop | |
+| R10 | Multi-vCPU possible | P0 runs one vCPU, but the cache is designed for concurrent readers |
+| R11 | Speed, measured against native and QBDI on the same CPU | the cost model is a hypothesis until measured |
+
+## 3. What we sacrifice
+
+1. **Isolation.** The guest shares the host address space. Syscalls are intercepted inside *managed* guest
+   execution, but a wild store, a computed branch into the cache or runtime, or a guest-written cache can
+   escape. Mitigation rule: keep mutable engine state in a few contiguous regions so MPK or guard
+   hardening can be added later.
+2. **ISA emulation.** The host must support every instruction the guest executes. There is no AVX
+   emulation on hosts that lack AVX.
+3. **Address freedom.** Identity mapping means a guest range the host already occupies cannot be mapped.
+   Fixed-address mappings fail explicitly, and embedders relocate whatever is relocatable.
+4. **Arbitrary MMIO at identity addresses.** Address-based interception of *every* access to a page needs
+   a page-protection fault path (§7). The engine cannot intercept a page the host itself owns, such as
+   KUSER_SHARED_DATA on a Windows host. That limitation is documented, not papered over by partial
+   operand rewriting.
+5. **Transparency.** A guest can observe timing differences and, if it searches for it, the code cache.
+
+## 4. Core execution model
+
+- **No IR on the fast path.** iced-x86 decodes a basic block. Ordinary instructions are re-encoded
+  byte-identical. Only *sensitive* instructions are rewritten (§5).
+- Guest GPRs, arithmetic RFLAGS, x87, SSE and AVX live **in the real host registers** while translated
+  code runs. There is no register allocation and no arithmetic-flag emulation. System-ish flag bits
+  (TF, AC) and implicit-PC state (x87 FIP) are virtualized (§5).
+- **Dispatcher.** Entering guest execution saves host callee-saved state and extended state (XSAVE), loads
+  guest state and jumps into the cache. Exiting reverses this. Embedder code never runs while guest state
+  is live in the registers.
+- **Translation identity.** A translation is keyed by **(guest PC, execution mode, policy)**. Mode means
+  CS bitness (16/32/64; 16 is unsupported). Policy is the instrumentation and translation configuration
+  that affects emitted code, and a policy change invalidates instead of widening the key. **The same PC in
+  a different mode is a different block.** Direct links, IBL tables and recovery lookup all honor this
+  invariant. IBL tables are per mode, so 32-bit cache code only probes the 32-bit table, and a mode change
+  always goes through a far-transition stub, never an IBL hit.
+- **Linking.** Direct branches are patched block-to-block. Indirect jmp/call/ret go through an inline
+  indirect-branch lookup (IBL) hash keyed by guest PC within the current mode's table. Hot paths later
+  become traces.
+- **Cost center.** ret and indirect branches dominate the overhead (DynamoRIO/fastBT experience). The
+  IBL, a return-address *predictor* and traces are first-class from the start.
+
+## 5. Rewritten instructions
+
+| Class | Rewrite |
+|---|---|
+| `call` | push the **guest** return PC, then a jump to the translated target. The stack never holds cache addresses. |
+| `ret`, indirect jmp/call | IBL lookup. Any return predictor must check the actual guest stack target and fall back (longjmp, unwinding, modified return addresses). |
+| Direct jcc/jmp | linked stubs |
+| RIP-relative operands | re-encode the displacement when the cache sits within ±2 GiB of the target (near-module cache placement); otherwise lower to absolute via scratch. A per-instruction support table marks each form supported / lowered / unsupported, and unsupported forms produce `Exit::Unsupported`, never wrong code. iced's BlockEncoder does **not** handle reach for us. |
+| `syscall`, `sysenter`, `int n`, `int3`, `ud2`, `hlt`, … | exit to the dispatcher with architectural `fault_pc` and `resume_pc` |
+| Far jmp/call/retf, `iret`, selector loads | bitness/mode transitions (§9), segment virtualization (§6) |
+| cpuid / rdtsc / rdtscp / xgetbv | a callout or exit only when hooked or masked, otherwise native |
+| Segment-prefixed operands of virtualized segments | base+disp using the guest base from the context block (§6) |
+| Hook points, budget, stop check | inserted at translation time, only where needed |
+| **Implicit PC exposure:** x87 `fnstenv`/`fstenv`/`fnsave`/`fsave`/`fxsave(64)`/`xsave*` | runs natively, followed by a fixup that rewrites the saved FIP (a cache address) to the guest PC via the reverse map. FDP is a guest data address under identity mapping, so it stays as is. Covers the classic `fnstenv` get-PC trick. |
+| `pushf`/`popf`/`iret` and guest TF/AC | **virtual flags** for TF (and AC, pending the spike): `popf`/`iret` never set host TF; the virtual TF lives in the context and switches the vCPU to single-step translation mode. `pushf` merges the virtual bits back in. Ordinary arithmetic flags stay native. |
+| Anything else that exposes host PC or translator state | classified in the support table as transparent / fixed up / trapped / unsupported. Never silently leaks. |
+
+Scratch space is the per-vCPU **context block**, never the guest stack. Every rewritten sequence carries
+recovery metadata (§10).
+
+## 6. Segments and the engine context
+
+- Vcpu state always holds the guest's architectural selectors and FS/GS bases.
+- **Windows host:** the host GS/TEB must stay intact at all times, because VEH, KiUserExceptionDispatcher
+  and the loader read `gs:` before we get control. So guest `gs:` (x64 TEB) and guest `fs:` (x86 TEB32)
+  accesses are **always rewritten**. The reason is host safety, not instruction availability:
+  `PF_RDWRFSGSBASE_AVAILABLE` is true on the dev machine.
+- **Engine context access.** Cache code must save its first scratch register *without* a free register,
+  without the guest stack, and without clobbering FLAGS. Strategies, in preference order:
+  - **C1, owned FS** (when FSGSBASE is reported): the engine owns **FS** (64-bit Windows code doesn't use
+    it), with its base pointing at the per-vCPU context block **below 4 GiB**. Spill with
+    `mov fs:[spill], reg`. The same form works from 64-bit and compat-mode code. **[spike]** FS base
+    stability across preemption, exceptions and guest selector loads.
+  - **C2, per-vCPU absolute** (universal fallback; needs no segment): the context block lives in the low
+    2 GiB, and translations embed its absolute address (`mov [abs32], reg` in 32-bit mode, SIB no-base
+    disp32 in 64-bit mode). The cost is per-vCPU translations, or per-vCPU patched context-address
+    operands, instead of a shared cache. This is fine for P0/P1 (single vCPU) and works in compat mode.
+    Under C2, the translation key also includes the **vCPU identity** (or the cache is per-vCPU), so one
+    vCPU can never run code that embeds another vCPU's context address.
+  - **C3, 64-bit mode only, Windows:** two inline TEB TLS slots (`TlsAlloc` indices < 64, checked at init).
+    One is a direct spill slot (`mov gs:[TlsSlots+a*8], reg`), the other holds the context pointer. It is
+    not usable from compat mode, where segment-relative linear addresses may truncate to 32 bits.
+  TEB layout knowledge stays in the Windows host module. Which strategy is chosen per mode is a host
+  decision made at init and reported by `HostConfig`.
+- The engine **fully virtualizes** any segment it owns: prefixed operands, `mov` to/from the selector,
+  push/pop of the selector, `rd/wr{fs,gs}base`, and `lar`/`lsl`/`verr` on it.
+- **Linux host (later):** the same model, with FSGSBASE detected via `AT_HWCAP2 & HWCAP2_FSGSBASE` and
+  `arch_prctl` as fallback. Missing support is an explicit init error.
+
+## 7. Memory
+
+- **Identity mapping.** A guest VA is the same host VA, so loads and stores run natively without checks.
+- **Ownership invariant.** `query_reserved()` and `find_free(hint)` return advisory snapshots only.
+  Ownership comes only from a real, non-clobbering reservation (Windows: `VirtualAlloc2` with placeholders;
+  Linux: `MAP_FIXED_NOREPLACE`). A fixed map fails atomically on collision. Reserve → commit → decommit
+  keeps the claim until an explicit release.
+- **Low-4 GiB pool.** Reserved at engine init for 32-bit guests, compat-mode code cache, and context blocks.
+- **Faults.** A host fault inside guest execution becomes `Exit::Fault{addr, access, kind, fault_pc}`.
+  The embedder can map, change protection, or emulate, then restart or resume.
+- **Address-based interception** (watch or MMIO pages): protect the page, take the fault, and report or
+  emulate that single access. Pages that fault often get adaptively re-translated with explicit
+  memory-operand instrumentation.
+- **Execute permission.** The cache doesn't inherit guest NX. Translation checks X at block entry and on
+  every page crossing. Protection changes and unmaps unlink and invalidate the affected code.
+
+## 8. Self-modifying code
+
+- Source pages with translations are write-protected.
+- On a guest write fault, in this order:
+  1. side-exit the writer from its current fragment,
+  2. invalidate the affected blocks and unlink incoming edges,
+  3. request a safepoint from other vCPUs executing on that page,
+  4. perform the write by single-stepping the faulting instruction with the page writable,
+  5. leave the page unprotected until its next translation, which re-arms the protection.
+- If the write overlaps the rest of the *currently executing* block, resume goes through re-translation,
+  never the stale tail.
+- Pages that thrash (JITs mixing code and data) switch to **check mode**. The page stays writable, and:
+  - every block from that page validates its source bytes (hash or compare) at entry;
+  - every store inside such a block gets an inline post-store overlap check against the block's own
+    source range (and any later block in the same trace), with a side exit to re-translation on overlap.
+  Together these prevent stale instructions from running later in the current block. Check-mode blocks
+  are not linked *into* from other blocks without passing through their entry check.
+- **Writes the engine cannot observe.** Writes through host aliases, other mappings of the same memory,
+  or embedder pointers come with a contract: the writer must call `invalidate(range)` after writing and
+  before any vCPU executes the range again, and must synchronize with running vCPUs itself (or stop them).
+  Writes through `Engine::write()` invalidate automatically.
+- Code memory is reclaimed via epochs, only after no vCPU can still be executing in a fragment.
+
+## 9. x86-32 and mixed bitness
+
+- The decoder, translator and block keys carry **bitness from the guest CS** from the start.
+- **Primary strategy:** run translated 32-bit blocks natively in **compatibility mode**. On Windows that's
+  selector 0x23, which exists in every x64 process. The cache for these blocks lives below 4 GiB. Guest
+  heaven's-gate far transfers become rewritten control flow.
+- **[spike]** gates on the Windows host:
+  - 64→32→64 execution.
+  - Faults in 32-bit cache code going VEH → recover → NtContinue back into compat mode, with SegCs = 0x23
+    preserved in a non-WoW64 process.
+  - Host TLS and GS preserved throughout.
+  - DS/ES/FS selector state and limits across transitions. KVM's backend reloads DS/ES to avoid stale limits.
+- **Fallback** if a host forbids compat mode: lower 32-bit blocks into 64-bit code with explicit 32-bit
+  address wrap, stack widths and legacy semantics. That is slower but contained in the translator.
+  FEX's CS-descriptor-driven decode is the reference.
+
+## 10. Precise state and fault recovery
+
+- Each emitted range has recovery metadata:
+  - host PC range → guest PC,
+  - live scratch spills and how to restore them,
+  - RSP and FLAGS deltas,
+  - REP progress,
+  - position inside an expanded call/ret or IBL sequence.
+- Translating a fault means: recover the architectural guest state, then return an `Exit`.
+- `Exit` carries `fault_pc` and `resume_pc` with x86 trap-vs-fault semantics. For example, `int3` resumes
+  after the instruction, while `#UD` and `#PF` retry it.
+
+## 11. Async entry (faults, signals, VEH)
+
+- Handlers **capture and redirect only**. The handler itself runs in async context, but **no embedder
+  callback ever does**: all of them run on the normal stack after `run()` returns. This differs from
+  FEX's MMIO path.
+- **Windows.** A first-in-line VEH. Ownership is found from the context pointer, via the owned FS base
+  or the TLS slot. Host GS is never changed, so TLS works.
+  - **Architecture gate [spike]:** the kernel builds the exception frame on the *guest* RSP. Test:
+    - unmapped RSP,
+    - a valid custom stack outside the TEB's StackBase/StackLimit,
+    - RSP near the guard page or stack boundary,
+    - guest bytes around RSP left unchanged.
+  - **Decided for now (momo, 2026-11-28):** on a Windows host the guest contract is "no live data below
+    RSP". Background follows. Exception delivery writes below guest RSP. Windows-ABI guests have no red zone, and
+    real Windows writes there too, so this behaves the same as native. A guest that keeps live data below
+    RSP (SysV red zone) would see it corrupted. Possible resolutions:
+    - (a) momo accepts a restricted guest contract ("no live data below RSP on a Windows host"), or
+    - (b) a solution such as virtual/lowered guest RSP for such guests.
+    It is not accepted by documentation alone.
+- **Linux (later).**
+  - Each engine thread has its own `sigaltstack`, and every handler uses `SA_ONSTACK`.
+  - The entry stub calls raw `sigaltstack(NULL, &cur)` and requires `SS_ONSTACK`. It then looks up
+    `cur.ss_sp` in an append-only, lock-free registry of engine altstacks, and touches context metadata
+    only on a registry hit. Magic and tid values detect corruption but don't prove ownership.
+  - Transition stubs are registered ranges with a per-PC recovery descriptor, like rseq abort handling.
+    A transition-state word tracks HOST / ENTERING / GUEST / EXITING / IN_HANDLER.
+  - Borrowed bases are restored when execution actually resumes in the cache.
+- **Signal classes** (both hosts):
+  - guest synchronous fault: becomes an `Exit`;
+  - runtime fault: chained or abort, never retried;
+  - async: recorded as pending and delivered at the next safe point. Only async signals may take the
+    record-and-return path.
+
+## 12. Instrumentation modes
+
+| Mode | Cost |
+|---|---|
+| fast | no callouts |
+| targeted | callouts or exits only at hooked addresses or ranges |
+| budget | exact count: per-block decrement, and the final block splits at the exact boundary |
+| single-step / TF | one instruction per block |
+| global per-instruction hook | a callout per instruction, preserving FLAGS and vector state (slow, accepted) |
+| memory read/write hooks (P1+) | affected blocks re-translated with memory-operand instrumentation |
+| basic-block hooks (P1+) | a callout at block entry |
+
+Hooks can be removed from inside their callback. Removal invalidates the instrumented translations.
+
+## 13. API sketch (Rust; mirrored as a C ABI)
+
+```rust
+let engine = Engine::new(Config { host: HostConfig::detect()?, ..Default::default() })?;
+engine.map(addr, size, Prot::RX)?;          // fails on collision, never clobbers
+engine.protect(addr, size, Prot::R)?;
+engine.invalidate(addr, size);
+let hook = engine.add_exec_hook(Range::new(a, b))?;
+
+let mut vcpu = engine.create_vcpu()?;       // bound to one host thread while running
+vcpu.state_mut().rip = entry;
+loop {
+    match vcpu.run(Budget::Unlimited) {
+        Exit::Syscall { fault_pc, resume_pc } => { /* embedder services it */ }
+        Exit::Fault { addr, access, kind, fault_pc } => { /* map/emulate/stop */ }
+        Exit::Interrupt { vector, .. } | Exit::Trapped { .. } | Exit::HookHit { .. } => {}
+        Exit::Unsupported { pc, reason } => break,
+        Exit::BudgetExhausted | Exit::Stopped => break,
+    }
+}
+```
+
+`Vcpu::stop_handle()` returns a `Send` handle for async stop.
+
+## 14. Crate layout (proposed)
+
+```
+crates/
+  core/      decode → translate → cache, IBL, recovery metadata, SMC (platform-agnostic)
+  host/      platform glue: memory, VEH/signals, segment strategy, thread binding (windows/, linux/)
+  asm/       enter/exit stubs, fault entry (global_asm!)
+  capi/      C ABI + generated C/C++ header
+  runner/    standalone test runner (raw code blobs, small test programs)
+  bench/     native vs Umi vs QBDI microbenchmarks
+```
+
+## 15. Phases
+
+- **P0 (platform spike, Windows host).** Prove the gates before the full translator:
+  - (a) VEH round trip and precise recovery from cache code, including the guest-RSP cases (§11),
+  - (b) compat-mode gates (§9),
+  - (c) dispatcher round trip with XSAVE,
+  - (d) IBL hit cost vs native ret,
+  - (e) owned-FS / TLS-slot context access and segment-rewrite overhead.
+  Microbenchmarks (call/ret-heavy, indirect jump table, straight-line ALU) run against native and QBDI.
+- **P1.** A minimal x64 + x86 translator with block linking, IBL, the exit loop, exec/global hooks, an
+  exact budget and SMC, plus the runner test suite.
+- **P2.** Traces, a return predictor, multi-vCPU, memory and basic-block hooks, and an instrumentation API.
+- **P3.** The Linux host, then FreeBSD/PS5.
+
+## 16. Prior art
+
+| Project | Relation | What we take |
+|---|---|---|
+| DynamoRIO (BSD) | closest same-ISA DBT; takes over the whole process | state recreation, IBL, linking/traces, SMC handling, transparency rules |
+| fastBT, HDTrans | lightweight x86→x86 DBTs; fastBT reports ~6% avg overhead on SPEC2006 (their CPU and config) | suggests a simple copier *can* approach native; ret optimizations. Historical numbers aren't a forecast: our own benchmarks decide. |
+| MS Nirvana / TTD | productized in-process x86 DBT on a Windows host | Windows-host feasibility; interpreting or re-translating for SMC |
+| VMware BT, VirtualBox raw mode | kernel x86→x86 BT | adaptive re-translation of trap-heavy instructions |
+| QBDI (Apache-2.0) | closest *library* shape (external state, VM.run, Windows x86 and x64 as separate builds) | API reference and **perf baseline**. By its own docs it has no signal handling, no new-thread handling and no C++ exceptions, and it has no mixed bitness in one VM. Our estimate (an inference, not demonstrated) is that retrofitting those costs about as much as our own core. |
+| Frida Gum/Stalker (wxWindows lic., permits use under its terms) | x86 relocator/rewriter, transformer API | Our policy is to take ideas only and not vendor code, to keep licensing simple. |
+| Pin / Intel SDE / XED | closed JIT DBT; XED decoder | XED as a future differential decode oracle |
+| FEX x86-64 host JIT + interpreter (removed in FEX-2310) | IR-based x86→x86 backend kept for compatibility testing; removed as a maintenance burden | guest-semantics reference. It is *not* a direct-copy design: lowering through an ARM-oriented IR and back is exactly what we avoid. |
+| FEX, box64, xtajit | cross-ISA | identity memory, syscall-as-exit, WoW64 handling patterns (FEX and xtajit handle 32-bit x86) |
+| QEMU TCG/Unicorn/Icicle/Valgrind, blink | IR-based (QEMU does register allocation, block chaining and host-signal SMC; the softmmu per-access path is system mode) | We avoid unnecessary cross-ISA lowering and per-access work. IR is not inherently slow. blink's linear memory is the same idea as our identity mapping. |
+
+The list above is a shortlist, not an exhaustive survey.
