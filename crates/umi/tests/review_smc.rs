@@ -1,6 +1,6 @@
 use iced_x86::code_asm::*;
 use iced_x86::BlockEncoderOptions;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use umi::{reg, Access, Engine, Exit, Fault, Prot, Vcpu};
 
 struct Guest {
@@ -138,4 +138,99 @@ fn tracked_rwx_code_does_not_change_neighbour_page_write_permissions() {
     let mut bytes = [0; 4];
     g.engine.read(data, &mut bytes).unwrap();
     assert_eq!(u32::from_le_bytes(bytes), 42);
+}
+
+#[test]
+fn a_second_writer_cannot_publish_while_the_first_smc_retry_owns_the_writable_page() {
+    const COPY_SIZE: u64 = 32 * 1024 * 1024;
+    const PAGE: u64 = 0x1000;
+    let code = 0x1200_0000;
+    let target = 0x2000_0000;
+    let source = 0x2400_0000;
+    let data = 0x2800_0000;
+    let stacks = 0x2810_0000;
+    let (publication, result) = (data, data + 4);
+
+    let engine = Engine::new().unwrap();
+    engine.map(code, 0x3000, Prot::RX).unwrap();
+    engine.map(target, COPY_SIZE, Prot::RWX).unwrap();
+    engine.map(source, COPY_SIZE, Prot::RW).unwrap();
+    engine.map(data, PAGE, Prot::RW).unwrap();
+    engine.map(stacks, 0x2_0000, Prot::RW).unwrap();
+
+    let function = [0xb8, 1, 0, 0, 0, 0xc3];
+    engine.write(target, &function).unwrap();
+    engine.write(source, &function).unwrap();
+    engine.write(source + PAGE, &[0xa5]).unwrap();
+
+    let warm = code;
+    let writer_b = code + 0x1000;
+    let writer_a = code + 0x2000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(rax, target).unwrap();
+    a.call(rax).unwrap();
+    a.syscall().unwrap();
+    engine.write(warm, &a.assemble(warm).unwrap()).unwrap();
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut spin = a.create_label();
+    a.set_label(&mut spin).unwrap();
+    let again = spin;
+    a.cmp(byte_ptr(target + PAGE), 0xa5).unwrap();
+    a.jne(again).unwrap();
+    a.mov(dword_ptr(target + 1), 9).unwrap();
+    a.mov(dword_ptr(publication), 1).unwrap();
+    a.mov(rax, target).unwrap();
+    a.call(rax).unwrap();
+    a.mov(dword_ptr(result), eax).unwrap();
+    a.syscall().unwrap();
+    engine.write(writer_b, &a.assemble(writer_b).unwrap()).unwrap();
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(rsi, source).unwrap();
+    a.mov(rdi, target).unwrap();
+    a.mov(rcx, COPY_SIZE).unwrap();
+    a.rep().movsb().unwrap();
+    a.syscall().unwrap();
+    engine.write(writer_a, &a.assemble(writer_a).unwrap()).unwrap();
+
+    let mut cpu_a = Vcpu::new(&engine).unwrap();
+    cpu_a.state_mut().rip = writer_a;
+    cpu_a.state_mut().gpr[reg::RSP] = stacks + 0xff00;
+
+    let start = Arc::new(Barrier::new(2));
+    let peer_engine = engine.clone();
+    let peer_start = start.clone();
+    let peer = std::thread::spawn(move || {
+        let mut cpu = Vcpu::new(&peer_engine).unwrap();
+        cpu.state_mut().rip = warm;
+        cpu.state_mut().gpr[reg::RSP] = stacks + 0x1_ff00;
+        let hook = cpu.add_exec_hook(writer_b, writer_b + 1);
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        assert_eq!(cpu.state().gpr[reg::RAX], 1);
+        cpu.state_mut().rip = writer_b;
+        assert!(matches!(cpu.run(), Exit::Hook { pc } if pc == writer_b));
+        peer_start.wait();
+        let exit = loop {
+            let exit = cpu.run();
+            if !matches!(exit, Exit::Hook { pc } if pc == writer_b) {
+                break exit;
+            }
+        };
+        cpu.remove_exec_hook(hook);
+        assert!(matches!(exit, Exit::Syscall { .. }));
+    });
+
+    start.wait();
+    assert!(matches!(cpu_a.run(), Exit::Syscall { .. }));
+    peer.join().unwrap();
+
+    let mut values = [0; 8];
+    engine.read(publication, &mut values).unwrap();
+    assert_eq!(u32::from_le_bytes(values[..4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(values[4..].try_into().unwrap()),
+        9,
+        "the second writer published before the first writer invalidated the stale translation"
+    );
 }
