@@ -42,6 +42,18 @@ cargo run -p umi-spikes --release --locked -- all
 
 Host capabilities affect which strategies are usable. These probes execute generated machine code and install exception handlers; run them in a disposable process. QBDI is an optional benchmark dependency, not a dependency of Umi's runtime.
 
+## Raw code blobs
+
+`umi-run` loads raw machine code, not PE or ELF executables:
+
+```sh
+cargo run -p umi --bin umi-run --release --locked -- guest.bin --mode x64 --budget 1000000
+```
+
+Select `--mode x86` for 32-bit encodings. `--trace` reports pre-instruction hook addresses. The runner prints the final exit, registers and execution statistics. It normally stops at a syscall or interrupt; `--continue-syscalls` advances past those exits without implementing their guest OS services.
+
+Use `--budget` to bound instruction execution. `--max-exits` limits returned exits, not instructions inside a native loop. Guest faults and unsupported instructions produce a nonzero process exit status.
+
 ## Minimal x64 guest
 
 ```rust
@@ -69,7 +81,7 @@ For x86 guest code, select `cpu.set_mode(umi::Mode::X86)` and use 32-bit instruc
 ## Execution contract
 
 - **Not a sandbox.** Guest and host share an address space. Guest code can corrupt mapped host memory; syscall interception is not isolation.
-- **Identity memory.** Guest addresses are host addresses. Occupied host mappings cannot be replaced; fixed guest mappings may fail.
+- **Identity memory.** Guest addresses are host addresses. Occupied host mappings cannot be replaced; fixed guest mappings may fail. Current Windows mapping bases require 64 KiB alignment, with page-multiple sizes; independent 4 KiB reservations are not supported yet.
 - **Native stack contract on Windows.** The guest needs a usable stack. A fault with an invalid guest stack pointer can terminate the entire host process before Umi receives the exception. Guest code must not rely on live data below its stack pointer.
 - **SMC coherence is single-vCPU.** Code invalidation does not yet interrupt another vCPU already running linked stale code; concurrent vCPU execution is not a supported coherence model.
 - **Host-supported ISA.** Umi does not aim to emulate CPU extensions absent from the host. Instrumentation and exact stepping add overhead; they are not the fast execution path.

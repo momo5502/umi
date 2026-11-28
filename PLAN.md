@@ -24,14 +24,15 @@ in `spikes/` plus a short result note in `docs/spike-results.md`.
 - [x] S0: Cargo workspace, CI build (MSVC, `.github/workflows/ci.yml`), `host::detect()` capability probe
       (FSGSBASE, XSAVE features/size, AVX/AVX2/AVX-512, CET status).
 - [x] S1: hand-written cache code entered via the dispatcher. Measure the enter/exit round trip with XSAVE.
-- [x] S2 (guest-stack cases: omp probe; TEB-bounds swap integration open): VEH fault in cache code. Capture, recover state, return an `Exit`, resume with NtContinue / normal re-entry.
+- [x] S2 (guest-stack cases: omp probe; TEB-bounds swap integrated in S2c): VEH fault in cache code. Capture, recover state, return an `Exit`, resume with NtContinue / normal re-entry.
       Guest-RSP cases: unmapped RSP, valid custom stack outside the TEB limits, near the guard page, bytes
       around RSP unchanged.
 - [x] S3 (direct VEH continue into 0x23 fails; trampoline path passes): compat mode. 64→32→64 via selector 0x23, a fault in 32-bit code → VEH → resume in
       compat mode, SegCs preserved, host GS/TLS intact, DS/ES/FS selector and limit behavior.
 - [x] S4 (C1 is unusable on Windows: the kernel resets the FS base on context switch): engine-owned FS base below 4 GiB. Check stability under preemption, faults and guest selector
       loads; fall back to the TLS slot. Measure the cost of each context-access form.
-- [x] S5 (flags-free IBL: call/ret 1.62x, indirect jmp 2.09x on a tight microbenchmark; QBDI baseline still open): IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
+- [x] S5 (flags-free IBL: call/ret 1.62x, indirect jmp 2.09x on a tight microbenchmark; QBDI baseline in
+      bench/qbdi, ~180-230x on the same kernels): IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
       table, straight-line ALU. Compare against native and QBDI.
 - [x] S2b: S2 coverage gaps: YMM upper halves, x87 state and MXCSR across VEH/NtContinue, repaired-fault
       retry, explicit host nonvolatile-register canaries for S1/S2.
@@ -69,7 +70,8 @@ doc is updated with the results.
       bindings belong to sogen's umi backend.
 - [~] Runner + test suite: `umi-run` runs raw x64/x86 blobs (budget, trace, syscall continue). Open:
       differential testing against native execution.
-- [ ] Page-granular `Engine::map` (Windows reservations are 64 KiB granular; currently `Error::Misaligned`).
+- [x] Page-granular `Engine::map`: guest pages on refcounted 64 KiB host reservations (M7). Guest mappings
+      share granules with each other, never with host memory.
 
 ## P2 / P3
 
@@ -79,4 +81,4 @@ doc is updated with the results.
 ## Open items
 
 - [x] Project name: **Umi** (momo, 2026-11-28).
-- [ ] Is QBDI available on this machine for baselines, or do we build it?
+- [x] QBDI baseline: official v0.12.1 SDK extracted for bench/qbdi (see docs/benchmarks.md).

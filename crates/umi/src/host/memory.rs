@@ -13,25 +13,12 @@ fn last_error() -> u32 {
 
 /// Host protection for guest memory. Guest code never executes in place (it runs from the
 /// cache), so guest pages are never host-executable.
-fn host_prot(p: Prot) -> u32 {
+pub(crate) fn host_prot(p: Prot) -> u32 {
     match (p.contains(Prot::R) || p.contains(Prot::X), p.contains(Prot::W)) {
         (_, true) => PAGE_READWRITE,
         (true, false) => PAGE_READONLY,
         (false, false) => PAGE_NOACCESS,
     }
-}
-
-/// Commit guest memory at exactly `addr`. Fails, never clobbers, if anything is there.
-pub fn map_fixed(addr: u64, size: usize, prot: Prot) -> Result<(), MemError> {
-    let p = unsafe { VirtualAlloc(addr as *const _, size, MEM_RESERVE | MEM_COMMIT, host_prot(prot)) };
-    if p.is_null() {
-        return Err(MemError("VirtualAlloc(fixed) failed (range occupied?)", last_error()));
-    }
-    if p as u64 != addr {
-        unsafe { VirtualFree(p, 0, MEM_RELEASE) };
-        return Err(MemError("VirtualAlloc returned a different address", 0));
-    }
-    Ok(())
 }
 
 pub fn protect(addr: u64, size: usize, prot: Prot) -> Result<(), MemError> {
@@ -42,12 +29,6 @@ pub fn protect(addr: u64, size: usize, prot: Prot) -> Result<(), MemError> {
     Ok(())
 }
 
-pub fn unmap(addr: u64) -> Result<(), MemError> {
-    if unsafe { VirtualFree(addr as *mut _, 0, MEM_RELEASE) } == 0 {
-        return Err(MemError("VirtualFree failed", last_error()));
-    }
-    Ok(())
-}
 
 /// An RWX region below 2 GiB for code cache, context blocks and IBL tables (strategy C2).
 pub struct LowRegion {

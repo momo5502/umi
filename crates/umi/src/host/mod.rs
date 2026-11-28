@@ -11,6 +11,9 @@ mod os;
 pub mod memory;
 
 #[cfg(windows)]
+pub mod space;
+
+#[cfg(windows)]
 pub mod veh;
 
 #[cfg(not(windows))]

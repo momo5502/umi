@@ -171,3 +171,16 @@ No instrumentation callbacks; warm block cache; best of five runs of 20,000,000 
 | Four-way indirect-jump table | 4.03 | 721.08 | 179.04 |
 
 These tiny branch-heavy kernels emphasize QBDI block-dispatch costs. They do not establish general application overhead or a general ranking of IR-based engines. Native timing differed materially from the earlier S5 samples; do not combine these numbers with separately measured Umi/S5 values to claim an engine speedup. A same-run comparison of complete translators and representative workloads remains future verification.
+
+## Raw-blob runner CLI
+
+Independently built `umi-run` at commit `ea40d0d` in an isolated checkout with `cargo build -p umi --bin umi-run --release --locked`, then launched the actual executable in separate processes:
+
+| Raw bytes | Options | Observed behavior | Process status |
+|---|---|---|---:|
+| `48 c7 c0 2a 00 00 00 0f 05` | default x64 | syscall exit, RAX 42, mode X64 | 0 |
+| `b8 29 00 00 00 40 0f 34` | `--mode x86` | 32-bit INC, sysenter exit, EAX 42, mode X86 | 0 |
+| `ff c0 eb fc` | `--budget 5 --trace` | five hook addresses alternating INC/JMP; RAX 3, next PC at JMP, budget exhausted | 0 |
+| `0f 0b` | default x64 | invalid-opcode fault at the blob entry | 1 |
+
+The captured results and trace order were checked programmatically without rerunning the processes. Temporary raw blobs were removed. This validates the raw-code CLI surface, not executable loading or guest syscall implementations.

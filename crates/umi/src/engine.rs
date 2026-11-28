@@ -7,6 +7,7 @@
 
 use crate::context::*;
 use crate::host::memory::{self, Bump, LowRegion, MemError, NearRegion};
+use crate::host::space::Space;
 use crate::host::veh;
 use crate::state::*;
 use crate::stubs::{self, Stubs};
@@ -27,7 +28,7 @@ pub enum Error {
     Host(MemError),
     /// The host lacks a feature Umi needs.
     UnsupportedHost(&'static str),
-    /// The address is not aligned to the host's allocation granularity (64 KiB on Windows).
+    /// The address or size is not page aligned.
     Misaligned,
 }
 
@@ -61,17 +62,11 @@ pub struct Engine {
     /// Writable guest pages holding translated code, made host-read-only so a guest store faults
     /// and invalidates (SMC, ARCHITECTURE §8).
     code_pages: Mutex<HashSet<u64>>,
+    /// Host reservations backing guest mappings. Lock order: `maps`, then `space`.
+    space: Mutex<Space>,
     /// Treat host-executable memory outside guest mappings as executable guest code.
     host_code: std::sync::atomic::AtomicBool,
     caps: crate::host::HostCaps,
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        for (&addr, _) in self.maps.get_mut().unwrap().iter() {
-            let _ = memory::unmap(addr);
-        }
-    }
 }
 
 impl Engine {
@@ -86,19 +81,19 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), host_code: Default::default(), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), host_code: Default::default(), caps }))
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
         &self.caps
     }
 
-    /// Map zeroed guest memory at exactly `[addr, addr+size)`. Never clobbers: fails with `Occupied`
-    /// if the range overlaps a guest mapping or host memory. `addr` must be 64 KiB aligned (the
-    /// Windows allocation granularity) and `size` page aligned; page-granular placement is planned.
+    /// Map zeroed guest memory at exactly `[addr, addr+size)` (page aligned). Never clobbers: fails
+    /// with `Occupied` if the range overlaps a guest mapping, or if host memory lives in any 64 KiB
+    /// granule the range touches (Windows' reservation granularity; guest mappings can share
+    /// granules with each other, not with the host).
     pub fn map(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
-        assert!(size.is_multiple_of(PAGE) && size > 0, "map: page-aligned, non-empty size required");
-        if !addr.is_multiple_of(0x1_0000) {
+        if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
             return Err(Error::Misaligned);
         }
         let mut maps = self.maps.write().unwrap();
@@ -107,7 +102,7 @@ impl Engine {
                 return Err(Error::Occupied);
             }
         }
-        memory::map_fixed(addr, size as usize, prot).map_err(|_| Error::Occupied)?;
+        self.space.lock().unwrap().map(addr, size, prot).map_err(|_| Error::Occupied)?;
         maps.insert(addr, Mapping { size, prot });
         Ok(())
     }
@@ -117,7 +112,7 @@ impl Engine {
         let mut maps = self.maps.write().unwrap();
         let m = maps.get_mut(&addr).ok_or(Error::NotMapped)?;
         self.forget_code_pages(addr, m.size);
-        memory::protect(addr, m.size as usize, prot)?;
+        self.space.lock().unwrap().protect(addr, m.size, prot)?;
         m.prot = prot;
         self.code_gen.fetch_add(1, Ordering::Release);
         Ok(())
@@ -127,7 +122,7 @@ impl Engine {
         let mut maps = self.maps.write().unwrap();
         let m = maps.remove(&addr).ok_or(Error::NotMapped)?;
         self.forget_code_pages(addr, m.size);
-        memory::unmap(addr)?;
+        self.space.lock().unwrap().unmap(addr, m.size);
         self.code_gen.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -200,10 +195,12 @@ impl Engine {
         let (_, m) = self.covering(addr, data.len() as u64).ok_or(Error::NotMapped)?;
         let page_lo = addr & !(PAGE - 1);
         let page_hi = (addr + data.len() as u64 + PAGE - 1) & !(PAGE - 1);
-        memory::protect(page_lo, (page_hi - page_lo) as usize, Prot::RW)?;
+        let space = self.space.lock().unwrap();
+        space.protect(page_lo, page_hi - page_lo, Prot::RW)?;
         // SAFETY: the range is mapped guest memory, now host-writable.
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
-        memory::protect(page_lo, (page_hi - page_lo) as usize, m.prot)?;
+        space.protect(page_lo, page_hi - page_lo, m.prot)?;
+        drop(space);
         self.forget_code_pages(page_lo, page_hi - page_lo);
         if m.prot.contains(Prot::X) {
             self.code_gen.fetch_add(1, Ordering::Release);
