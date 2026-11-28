@@ -31,7 +31,7 @@ in `spikes/` plus a short result note in `docs/spike-results.md`.
       compat mode, SegCs preserved, host GS/TLS intact, DS/ES/FS selector and limit behavior.
 - [x] S4 (C1 is unusable on Windows: the kernel resets the FS base on context switch): engine-owned FS base below 4 GiB. Check stability under preemption, faults and guest selector
       loads; fall back to the TLS slot. Measure the cost of each context-access form.
-- [ ] S5: IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
+- [x] S5 (flags-free IBL: call/ret 1.62x, indirect jmp 2.09x on a tight microbenchmark; QBDI baseline still open): IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
       table, straight-line ALU. Compare against native and QBDI.
 - [x] S2b: S2 coverage gaps: YMM upper halves, x87 state and MXCSR across VEH/NtContinue, repaired-fault
       retry, explicit host nonvolatile-register canaries for S1/S2.

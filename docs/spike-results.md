@@ -101,3 +101,27 @@ Command: `target/release/umi-spikes.exe s2b` — exit 0.
 | Integrated TEB swap and guard-adjacent INT3 | passed at 136 bytes above the guard; original host TEB bounds restored and handler ran below guest RSP |
 
 This closes the earlier untested YMM-upper-half, guest FCW/MXCSR, repaired-retry and listed host-register canary cases. It does not establish every XSAVE component or x87 data-register/status/tag preservation: the explicit extended-state pattern is YMM2 plus FCW and MXCSR. Host FCW/MXCSR preservation is not included in the register-canary mismatch mask.
+
+## S4 / S7: context access and FS instability
+
+Commands: `S4_DIAG=1 target/release/umi-spikes.exe s4` and `target/release/umi-spikes.exe s4` — both exited 0.
+
+The diagnostic installed FS bases `0x10000000` and `0x7ff000000000`, then polled RDFSBASE without dereferencing FS. In all five trials per base, the observed value changed to zero before the polling limit. Observed intervals ranged from 7.10 microseconds to 77.96 milliseconds. After `Sleep(50)`, FS base was also zero instead of the installed value. These times are observations under concurrent smoke runs, not a stability guarantee or scheduling-latency benchmark.
+
+FSGSBASE availability therefore does **not** make an engine-owned FS base usable on this Windows host. Immediate successful FS-relative loads or a successful exception continuation cannot establish stability across scheduling.
+
+| Context strategy | Observed result |
+|---|---|
+| C1, FS-relative access before a switch | x64/compat short loops and one VEH continuation passed; host FS base restored |
+| C1, scheduling stability | unsupported; installed FS base was lost |
+| C2, embedded low absolute context | 24 threads × 300,000,000 iterations, alternating x64/compat mode; zero failures in 451.55 ms |
+| C3, inline TEB TLS slots | slots 1 and 2 allocated; direct GS store/read matched `TlsGetValue` |
+
+| Dependent spill/reload form | TSC cycles per pair |
+|---|---:|
+| C2 absolute | 2.87 |
+| C3 GS/TLS slot | 2.86 |
+
+The two smoke commands ran concurrently. The cost samples do not support ranking C2 against C3; they are approximately equal here. C2 is the demonstrated common Windows x64/compat baseline. This run does not establish segment strategy behavior on Linux or FreeBSD.
+
+Review findings sent to the implementation owner: unsupported C1 dereferences must not remain a potentially preemptible default smoke path, and each fresh TLS allocation used for an inline-slot benchmark needs its own index-range check.

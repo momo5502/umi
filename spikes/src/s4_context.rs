@@ -123,7 +123,7 @@ pub fn fs_stability() {
         }
     }
     // Same, but sleeping to force a context switch.
-    let mut seen = 0u64;
+    let seen: u64;
     let mut a = CodeAssembler::new(64).unwrap();
     a.rdfsbase(r9).unwrap();
     a.wrfsbase(rcx).unwrap();
@@ -156,58 +156,6 @@ pub fn run() -> bool {
     let host_fs = host_fsbase();
     println!("  host FS base before: {host_fs:#x}");
 
-    // ---- a) + d): 64-bit and compat fs:[magic] reads, host FS base restored ----
-    {
-        let mut mem = LowMem::new(1 << 20);
-        let ctx = new_context(&mut mem, caps.xcr0);
-        let ca = ctx as *mut Context as u64;
-        let stubs = build_stubs_full(&mut mem, ca, StubOpts { xsave: true, teb_swap: false, own_fs: true });
-        let stack = mem.alloc(0x4000, 64) + 0x3F00;
-        ctx.scratch[8] = 0x5EED_1234;
-        for bits in [64u32, 32] {
-            let blk = fs_loop(&mut mem, ca, stubs.exit, bits, 0x5EED_1234);
-            ctx.gpr[4] = stack;
-            ctx.gpr[5] = 1000;
-            ctx.rip = blk;
-            let r = if bits == 32 { call_enter32(&stubs, ctx, blk as u32) } else { call_enter(&stubs) };
-            ok &= report(
-                &format!("a) fs:[ctx] in {bits}-bit mode"),
-                r == 5 && host_fsbase() == host_fs,
-                format!("reason={r:#x} host FS restored={}", host_fsbase() == host_fs),
-            );
-        }
-
-        // ---- c) VEH continue into 64-bit cache code keeps the owned FS base ----
-        let mut a = CodeAssembler::new(64).unwrap();
-        let mut bad = a.create_label();
-        let mut u = a.create_label();
-        a.cmp(dword_ptr(OFF_MAGIC).fs(), 0x5EED_1234).unwrap();
-        a.jne(bad).unwrap();
-        a.set_label(&mut u).unwrap();
-        a.ud2().unwrap();
-        a.cmp(dword_ptr(OFF_MAGIC).fs(), 0x5EED_1234).unwrap();
-        a.jne(bad).unwrap();
-        set_reason(&mut a, ca, 6, false);
-        a.jmp(stubs.exit).unwrap();
-        a.set_label(&mut bad).unwrap();
-        set_reason(&mut a, ca, BAD, false);
-        a.jmp(stubs.exit).unwrap();
-        let (blk, l) = mem.emit_labels(&mut a, &[u]);
-        SKIP_LO.store(l[0], Ordering::Release);
-        SKIP_HI.store(l[0] + 1, Ordering::Release);
-        let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
-        ctx.rip = blk;
-        ctx.gpr[4] = stack;
-        let r = call_enter(&stubs);
-        unsafe { RemoveVectoredExceptionHandler(h) };
-        let fsh = FS_IN_HANDLER.load(Ordering::Acquire);
-        ok &= report(
-            "c) owned FS across VEH continue",
-            r == 6,
-            format!("reason={r:#x} FS base seen in handler={fsh:#x} (ctx={ca:#x})"),
-        );
-    }
-
     // ---- C1 gate: is a user-written FS base preserved across a context switch? ----
     let c1_stable = {
         let mut mem = LowMem::new(1 << 16);
@@ -229,6 +177,64 @@ pub fn run() -> bool {
         if c1_stable { "STABLE" } else { "UNSUPPORTED" },
         if c1_stable { "kept" } else { "reset" }
     );
+
+    // C1 loads through fs: are only safe if the base survives preemption, so they run only when the
+    // gate passed (never on Windows 10.0.26300).
+    if c1_stable {
+        // ---- a) + d): 64-bit and compat fs:[magic] reads, host FS base restored ----
+        {
+            let mut mem = LowMem::new(1 << 20);
+            let ctx = new_context(&mut mem, caps.xcr0);
+            let ca = ctx as *mut Context as u64;
+            let stubs = build_stubs_full(&mut mem, ca, StubOpts { xsave: true, teb_swap: false, own_fs: true });
+            let stack = mem.alloc(0x4000, 64) + 0x3F00;
+            ctx.scratch[8] = 0x5EED_1234;
+            for bits in [64u32, 32] {
+                let blk = fs_loop(&mut mem, ca, stubs.exit, bits, 0x5EED_1234);
+                ctx.gpr[4] = stack;
+                ctx.gpr[5] = 1000;
+                ctx.rip = blk;
+                let r = if bits == 32 { call_enter32(&stubs, ctx, blk as u32) } else { call_enter(&stubs) };
+                ok &= report(
+                    &format!("a) fs:[ctx] in {bits}-bit mode"),
+                    r == 5 && host_fsbase() == host_fs,
+                    format!("reason={r:#x} host FS restored={}", host_fsbase() == host_fs),
+                );
+            }
+
+            // ---- c) VEH continue into 64-bit cache code keeps the owned FS base ----
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut bad = a.create_label();
+            let mut u = a.create_label();
+            a.cmp(dword_ptr(OFF_MAGIC).fs(), 0x5EED_1234).unwrap();
+            a.jne(bad).unwrap();
+            a.set_label(&mut u).unwrap();
+            a.ud2().unwrap();
+            a.cmp(dword_ptr(OFF_MAGIC).fs(), 0x5EED_1234).unwrap();
+            a.jne(bad).unwrap();
+            set_reason(&mut a, ca, 6, false);
+            a.jmp(stubs.exit).unwrap();
+            a.set_label(&mut bad).unwrap();
+            set_reason(&mut a, ca, BAD, false);
+            a.jmp(stubs.exit).unwrap();
+            let (blk, l) = mem.emit_labels(&mut a, &[u]);
+            SKIP_LO.store(l[0], Ordering::Release);
+            SKIP_HI.store(l[0] + 1, Ordering::Release);
+            let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
+            ctx.rip = blk;
+            ctx.gpr[4] = stack;
+            let r = call_enter(&stubs);
+            unsafe { RemoveVectoredExceptionHandler(h) };
+            let fsh = FS_IN_HANDLER.load(Ordering::Acquire);
+            ok &= report(
+                "c) owned FS across VEH continue",
+                r == 6,
+                format!("reason={r:#x} FS base seen in handler={fsh:#x} (ctx={ca:#x})"),
+            );
+        }
+    } else {
+        println!("  a)/c) C1 fs:[ctx] checks skipped (C1 unsupported)");
+    }
 
     // ---- b) preemption: 2x CPUs threads, each with its own context and magic ----
     {
@@ -297,6 +303,7 @@ pub fn run() -> bool {
         let mut mem = LowMem::new(1 << 16);
         let cell = mem.alloc(64, 64);
         let i = unsafe { TlsAlloc() };
+        let c3_inline = i < 64;
         let forms: [(&str, AsmMemoryOperand); 3] = [
             ("C1 fs:[off]", qword_ptr(0x40u64).fs()),
             ("C2 [abs32]", qword_ptr(cell)),
@@ -305,6 +312,10 @@ pub fn run() -> bool {
         for (name, m) in forms {
             if name.starts_with("C1") && !c1_stable {
                 println!("  bench {name:<22} skipped (C1 unsupported on this host)");
+                continue;
+            }
+            if name.starts_with("C3") && !c3_inline {
+                println!("  bench {name:<22} skipped (TlsAlloc index {i} is not an inline slot)");
                 continue;
             }
             let mut a = CodeAssembler::new(64).unwrap();
