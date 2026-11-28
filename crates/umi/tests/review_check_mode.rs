@@ -108,3 +108,38 @@ fn a_remapped_page_does_not_inherit_the_old_mappings_smc_history() {
         "a fresh mapping must earn its own check-mode threshold"
     );
 }
+
+#[test]
+fn engine_write_republishes_check_page_targets_through_direct_and_ibl_links() {
+    let mut g = guest(0x0efc_0000);
+    run_hot_loop(&mut g, 32);
+    assert_eq!(g.cpu.stats.check_pages_entered, 1);
+
+    let direct = g.main + 0x100;
+    let indirect = g.main + 0x200;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.call(g.code).unwrap();
+    a.syscall().unwrap();
+    g.engine.write(direct, &a.assemble(direct).unwrap()).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(rax, g.code).unwrap();
+    a.call(rax).unwrap();
+    a.syscall().unwrap();
+    g.engine.write(indirect, &a.assemble(indirect).unwrap()).unwrap();
+
+    for entry in [direct, indirect] {
+        g.cpu.state_mut().rip = entry;
+        assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+        assert_eq!(g.cpu.state().gpr[reg::RAX], 32);
+    }
+
+    g.engine.write(g.code + 1, &9u32.to_le_bytes()).unwrap();
+    g.cpu.state_mut().rip = direct;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 9);
+
+    g.engine.write(g.code + 1, &11u32.to_le_bytes()).unwrap();
+    g.cpu.state_mut().rip = indirect;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 11);
+}
