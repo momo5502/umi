@@ -189,6 +189,14 @@ recovery metadata (§10).
   maps, code pages, reservations), so concurrent unmap/protect/tracking can't pull memory from under
   a copy. Emulated accesses may straddle adjacent mappings (checked piece by piece, all-or-nothing).
 
+**SMC write window.** A store that faults on a protected code page opens a window on that page:
+translations made from it during the window check their own source, like check-mode blocks. All its
+existing (unchecked) translations are dropped on every vCPU, and running peers are waited for, while
+the page is *still protected*. Only then is it made writable for the retried store. A second writer
+that slips in through the open window, and publishes, can only reach checked code. The window closes
+(with another invalidation) once the retried store retired. Checked blocks also end after CPUID and
+SERIALIZE, the instructions another core uses to synchronize with cross-modified code (SDM 8.1.3).
+
 **Check mode** (single-vCPU engines only). A page that takes `CHECK_MODE_THRESHOLD` SMC faults
 within `CHECK_MODE_WINDOW` (100 ms; slower writes never add up) stays writable instead of being re-protected, so JIT-style code that keeps patching it no longer faults.
 Blocks translated from such a page (or reaching into one) carry a byte snapshot of their source:

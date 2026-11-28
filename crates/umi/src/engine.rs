@@ -90,6 +90,9 @@ pub struct Engine {
     /// SMC faults per page, to decide when a page goes to check mode.
     /// Per page: (start of the current window, SMC faults in it).
     smc_hits: Mutex<HashMap<u64, (std::time::Instant, u32)>>,
+    /// Code pages inside an SMC write window (unprotected for a faulting store's retry), with the
+    /// number of open windows. Translations from them carry source checks, like check pages.
+    smc_windows: Mutex<HashMap<u64, u32>>,
     /// Serializes vCPU registration against entering check mode, so check mode never coexists with
     /// a second vCPU.
     registration: Mutex<()>,
@@ -112,7 +115,7 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), check_pages: Mutex::new(HashSet::new()), smc_hits: Mutex::new(HashMap::new()), registration: Mutex::new(()), check_pages_left: AtomicU64::new(0), host_code: Default::default(), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), check_pages: Mutex::new(HashSet::new()), smc_hits: Mutex::new(HashMap::new()), smc_windows: Mutex::new(HashMap::new()), registration: Mutex::new(()), check_pages_left: AtomicU64::new(0), host_code: Default::default(), caps }))
     }
 
     /// Pages moved from check mode back to fault mode (second vCPU, protect/unmap).
@@ -240,7 +243,7 @@ impl Engine {
                 .range(..=p)
                 .next_back()
                 .is_some_and(|(&s, m)| p + PAGE <= s + m.size && m.prot.contains(Prot::W) && m.prot.contains(Prot::X));
-            if writable_code && !pages.contains(&p) && !self.is_check_page(p) && self.space.lock().unwrap().protect(p, PAGE, Prot::R).is_ok() {
+            if writable_code && !pages.contains(&p) && !self.is_unprotected_code(p) && self.space.lock().unwrap().protect(p, PAGE, Prot::R).is_ok() {
                 pages.insert(p);
             }
             p += PAGE;
@@ -249,17 +252,48 @@ impl Engine {
 
     /// A guest write fault at `addr`: if it hit a code-protected page, drop the protection,
     /// invalidate translations and return true (the store must be retried).
-    pub(crate) fn smc_fault(&self, addr: u64) -> bool {
+    /// A guest store faulted on a write-protected code page. Opens the page's SMC write window:
+    /// from now on its translations check their source; every existing (unchecked) translation of
+    /// it is dropped on all vCPUs, running peers included, while the page is still protected; only
+    /// then is it made writable. A second writer that slips in through the open window can only
+    /// reach checked code. The window closes in `close_smc_window` once the retried store retired.
+    pub(crate) fn smc_fault(&self, addr: u64, vcpu: *const VcpuShared) -> bool {
         let page = addr & !(PAGE - 1);
-        let maps = self.maps.read().unwrap();
-        let mut pages = self.code_pages.lock().unwrap();
-        if !pages.remove(&page) {
+        if !self.code_pages.lock().unwrap().contains(&page) {
             return false;
         }
-        if let Some((_, m)) = Self::find(&maps, page, PAGE) {
-            let _ = self.space.lock().unwrap().protect(page, PAGE, m.prot);
+        *self.smc_windows.lock().unwrap().entry(page).or_insert(0) += 1;
+        self.invalidate(Some((page, page + PAGE)), Some(vcpu));
+        let maps = self.maps.read().unwrap();
+        let mut pages = self.code_pages.lock().unwrap();
+        if pages.remove(&page) {
+            if let Some((_, m)) = Self::find(&maps, page, PAGE) {
+                let _ = self.space.lock().unwrap().protect(page, PAGE, m.prot);
+            }
         }
         true
+    }
+
+    /// The retried store on `range`'s page retired: close its window and drop the translations
+    /// made from the old or in-flux bytes.
+    pub(crate) fn close_smc_window(&self, range: (u64, u64), vcpu: *const VcpuShared) {
+        {
+            let mut w = self.smc_windows.lock().unwrap();
+            if let Some(n) = w.get_mut(&range.0) {
+                *n -= 1;
+                if *n == 0 {
+                    w.remove(&range.0);
+                }
+            }
+        }
+        self.invalidate(Some(range), Some(vcpu));
+    }
+
+    /// Code pages that are not write-protected while translated: check pages and pages in an SMC
+    /// write window. Their translations check their own source.
+    pub(crate) fn is_unprotected_code(&self, page: u64) -> bool {
+        let page = page & !(PAGE - 1);
+        self.is_check_page(page) || self.smc_windows.lock().unwrap().contains_key(&page)
     }
 
     pub(crate) fn is_check_page(&self, page: u64) -> bool {
@@ -977,7 +1011,7 @@ impl Vcpu {
         let ci = self.cache_for(pc, mode);
         // A block from a check page (or reaching into one) checks its own source.
         let page = pc & !(PAGE - 1);
-        let checked = self.engine.is_check_page(page) || self.engine.is_check_page(page + PAGE);
+        let checked = self.engine.is_unprotected_code(page) || self.engine.is_unprotected_code(page + PAGE);
         if checked {
             self.stats.checked_blocks_translated += 1;
         }
@@ -1177,7 +1211,7 @@ impl Vcpu {
         // A store into code may have been interrupted before its retry completed (or committed
         // part of a REP): invalidate before the embedder can observe anything.
         for range in core::mem::take(&mut self.deferred_smc) {
-            self.engine.invalidate(Some(range), Some(Arc::as_ptr(&self.shared)));
+            self.engine.close_smc_window(range, Arc::as_ptr(&self.shared));
         }
         // Unspent budget of the current chunk goes back to the total.
         let chunk = self.chunk();
@@ -1226,7 +1260,7 @@ impl Vcpu {
             // (ourselves included, through our own queue), before the guest's next instruction.
             if !self.deferred_smc.is_empty() && temp.is_none() {
                 for range in core::mem::take(&mut self.deferred_smc) {
-                    self.engine.invalidate(Some(range), Some(Arc::as_ptr(&self.shared)));
+                    self.engine.close_smc_window(range, Arc::as_ptr(&self.shared));
                 }
             }
             self.drain_invalidations();
@@ -1741,10 +1775,9 @@ impl Vcpu {
             c => Fault::Other(c),
         };
         if let Fault::Access { addr, access: Access::Write } = fault {
-            if self.engine.smc_fault(addr) {
-                // The page is writable again, but nobody is told yet: invalidating before the store
-                // retires would let a peer retranslate the old bytes and run them after the guest
-                // published the change. `run_inner` invalidates once the retried store is done.
+            if self.engine.smc_fault(addr, Arc::as_ptr(&self.shared)) {
+                // The page is writable now, with every unchecked translation of it gone. Once the
+                // retried store retired, `run_inner` closes the window (and invalidates again).
                 let page = addr & !(PAGE - 1);
                 self.deferred_smc.push((page, page + PAGE));
                 if self.engine.note_smc(page) {

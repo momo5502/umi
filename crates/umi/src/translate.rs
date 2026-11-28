@@ -1128,6 +1128,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                 if env.checked && writes_memory(&ins) {
                     em.check_point(ip, next);
                 }
+                // A serializing instruction is how another core synchronizes with cross-modified
+                // code (SDM 8.1.3): what follows it must pass a fresh source check.
+                if env.checked && matches!(ins.mnemonic(), Mnemonic::Cpuid | Mnemonic::Serialize) {
+                    fallthrough = Some(next);
+                    break;
+                }
                 ip = next;
                 if next >= page_end {
                     fallthrough = Some(next); // don't run past the page we validated

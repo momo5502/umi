@@ -4,6 +4,10 @@ use crate::state::Prot;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+/// Host caches stay at or above this address, leaving the low range guests (and 32-bit images) use
+/// most; guest code from address 0 up is still within the translator's reach of it.
+const LOW_CACHE_FLOOR: u64 = 0x3000_0000;
+
 #[derive(Debug)]
 pub struct MemError(pub &'static str, pub u32);
 
@@ -39,7 +43,7 @@ pub struct LowRegion {
 impl LowRegion {
     pub fn new(size: usize) -> Result<Self, MemError> {
         let mut req = MEM_ADDRESS_REQUIREMENTS {
-            LowestStartingAddress: 0x1000_0000 as *mut _,
+            LowestStartingAddress: LOW_CACHE_FLOOR as *mut _,
             HighestEndingAddress: 0x7FFF_FFFF as *mut _,
             Alignment: 0,
         };
@@ -72,7 +76,7 @@ pub struct NearRegion {
 impl NearRegion {
     pub fn new(center: u64, size: usize) -> Result<Self, MemError> {
         const GIB: u64 = 1 << 30;
-        let lo = center.saturating_sub(GIB).max(0x1_0000) & !0xFFFF;
+        let lo = center.saturating_sub(GIB).max(LOW_CACHE_FLOOR) & !0xFFFF;
         // HighestEndingAddress must be one below an allocation-granularity (64 KiB) boundary.
         let hi = (center.saturating_add(GIB).min(0x7FFF_FFFF_0000) & !0xFFFF) - 1;
         let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: lo as *mut _, HighestEndingAddress: hi as *mut _, Alignment: 0 };

@@ -83,7 +83,9 @@ fn entry_mismatch_does_not_report_a_spurious_single_step() {
     bytes.extend_from_slice(&[0xeb, 0xf7]); // jmp entry
     g.engine.write(entry, &bytes).unwrap();
     g.cpu.state_mut().rip = entry;
-    g.cpu.state_mut().gpr[reg::RAX] = 1;
+    // The patched address (high byte 0x80, sign-extended) is in kernel space: guaranteed to fault,
+    // whatever the host process has mapped at low addresses.
+    g.cpu.state_mut().gpr[reg::RAX] = 0x80;
     g.cpu.state_mut().rflags |= 0x100;
 
     assert_eq!(g.cpu.run(), Exit::SingleStep { pc: entry, next: entry + 7 });
