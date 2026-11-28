@@ -54,11 +54,9 @@ impl Runner {
             s.gpr[*r] = args.get(i).copied().unwrap_or(0);
         }
         s.rip = f as u64;
-        loop {
-            match self.cpu.run() {
-                Exit::Syscall { pc, .. } if pc == sentinel => return self.cpu.state().gpr[reg::RAX],
-                e => panic!("guest stopped in {f:#x}: {e:?}"),
-            }
+        match self.cpu.run() {
+            Exit::Syscall { pc, .. } if pc == sentinel => self.cpu.state().gpr[reg::RAX],
+            e => panic!("guest stopped in {f:#x}: {e:?}"),
         }
     }
 }
