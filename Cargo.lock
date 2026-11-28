@@ -26,13 +26,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "umi-capi"
-version = "0.1.0"
-dependencies = [
- "umi",
-]
-
-[[package]]
 name = "umi-spikes"
 version = "0.1.0"
 dependencies = [

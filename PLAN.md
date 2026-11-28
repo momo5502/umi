@@ -12,7 +12,7 @@ written into sogen.
 - x86-64 + x86-32 + mixed (WoW64) from the first supported release.
 - Windows x64 host first, then Linux. The core is platform-agnostic; platform glue lives in `host`.
 - Not a sandbox (same as FEX); WHP covers isolation. Keep later hardening possible.
-- Rust + iced-x86, C ABI plus a C++ header.
+- Rust + iced-x86. umi is a pure Rust library; C/C++ bindings belong to sogen (momo, 2026-11-28).
 - A KVM-style `run() -> Exit` API. No embedder callback runs in async (VEH/signal) context; only the
   capture/redirect handler does.
 
@@ -65,9 +65,11 @@ doc is updated with the results.
       translation (M5). Open: per-page invalidation with unlinking, thrash/check mode, epoch reclaim
       for multi-vCPU.
 - [x] Hooks: exec address/range, global per-instruction, removal at the hook exit; exact budget; async stop (M4).
-- [x] C ABI + C++ header: `crates/umi-capi` (umi.dll / umi.lib, include/umi.h, include/umi.hpp), C++ smoke test in CI.
-- [ ] Runner + test suite: raw code blobs for x64 and x86, differential testing against native execution
-      where possible.
+- [x] ~~C ABI + C++ header~~: out of scope for umi (momo). A draft lived in commit 95249fb and was removed;
+      bindings belong to sogen's umi backend.
+- [~] Runner + test suite: `umi-run` runs raw x64/x86 blobs (budget, trace, syscall continue). Open:
+      differential testing against native execution.
+- [ ] Page-granular `Engine::map` (Windows reservations are 64 KiB granular; currently `Error::Misaligned`).
 
 ## P2 / P3
 

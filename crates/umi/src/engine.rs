@@ -27,6 +27,8 @@ pub enum Error {
     Host(MemError),
     /// The host lacks a feature Umi needs.
     UnsupportedHost(&'static str),
+    /// The address is not aligned to the host's allocation granularity (64 KiB on Windows).
+    Misaligned,
 }
 
 impl From<MemError> for Error {
@@ -91,10 +93,14 @@ impl Engine {
         &self.caps
     }
 
-    /// Map zeroed guest memory at exactly `[addr, addr+size)` (page granular). Never clobbers: fails
-    /// with `Occupied` if the range overlaps a guest mapping or host memory.
+    /// Map zeroed guest memory at exactly `[addr, addr+size)`. Never clobbers: fails with `Occupied`
+    /// if the range overlaps a guest mapping or host memory. `addr` must be 64 KiB aligned (the
+    /// Windows allocation granularity) and `size` page aligned; page-granular placement is planned.
     pub fn map(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
-        assert!(addr.is_multiple_of(PAGE) && size.is_multiple_of(PAGE) && size > 0, "map: page-aligned, non-empty range required");
+        assert!(size.is_multiple_of(PAGE) && size > 0, "map: page-aligned, non-empty size required");
+        if !addr.is_multiple_of(0x1_0000) {
+            return Err(Error::Misaligned);
+        }
         let mut maps = self.maps.write().unwrap();
         if let Some((&s, m)) = maps.range(..addr + size).next_back() {
             if s + m.size > addr {
@@ -296,17 +302,6 @@ struct Temp {
 /// Identifies an execution hook (see `Vcpu::add_exec_hook`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HookId(u64);
-
-impl HookId {
-    /// The id as a plain integer (for FFI). Never 0.
-    pub fn to_raw(self) -> u64 {
-        self.0
-    }
-
-    pub fn from_raw(raw: u64) -> Self {
-        HookId(raw)
-    }
-}
 
 /// Requests a stop of a vCPU from any thread. A running vCPU notices it at its next block entry
 /// when it is in controlled mode (`Vcpu::set_stoppable(true)`, or a budget is set); otherwise at its

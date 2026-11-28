@@ -2,15 +2,15 @@
 
 Umi is a standalone x86/x86-64 CPU engine being developed for fast, same-ISA execution and instrumentation. It translates x86 code into an x86 code cache: ordinary instructions run natively, while control flow, system calls and selected operations remain under the engine's control.
 
-The design combines a DynamoRIO-style execution model with an embeddable CPU interface. Guest OS services belong to the embedder, not Umi. It does not require a hypervisor.
+The design combines a DynamoRIO-style execution model with an embeddable Rust CPU interface. Guest OS services belong to the embedder, not Umi. It does not require a hypervisor.
 
 ## Status
 
 The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, exact budgets, async stop and single-vCPU self-modifying code are implemented.
 
-Selector operations, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. Virtual single-stepping and the C/C++ interface are not implemented yet. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
+Selector operations, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. Virtual single-stepping is not implemented yet. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
 
-Windows x64 is the first host target. Linux and FreeBSD are planned. Rust and iced-x86 provide the implementation foundation; a C ABI and C++ interface are planned.
+Windows x64 is the first host target. Linux and FreeBSD are planned. Umi is a pure Rust library using iced-x86. Future C/C++ bindings belong in sogen's integration layer, not this repository.
 
 See the [measured results](docs/spike-results.md) for verified behavior and coverage limits. Microbenchmarks are not application-performance guarantees.
 

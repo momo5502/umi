@@ -20,7 +20,7 @@ translate across ISAs.
 - An exit-based run loop: syscall, interrupt, fault, trapped instruction, hook, budget, stop.
 - Selective instrumentation: address/range hooks, a global per-instruction hook (slow mode), and later
   basic-block and memory-access hooks plus an instrumentation API.
-- A Rust core with a C ABI and a thin C++ header.
+- A pure Rust library. C/C++ bindings belong to the embedder (sogen's umi backend).
 
 **Out of scope (embedder responsibilities)**
 - Guest OS logic: PE/ELF loading, TEB/PEB, syscall numbering and implementation, exception dispatch.
@@ -262,7 +262,7 @@ recovery metadata (§10).
 
 Hooks can be removed from inside their callback. Removal invalidates the instrumented translations.
 
-## 13. API sketch (Rust; mirrored as a C ABI)
+## 13. API sketch (Rust)
 
 ```rust
 let engine = Engine::new(Config { host: HostConfig::detect()?, ..Default::default() })?;
@@ -293,7 +293,6 @@ crates/
   core/      decode → translate → cache, IBL, recovery metadata, SMC (platform-agnostic)
   host/      platform glue: memory, VEH/signals, segment strategy, thread binding (windows/, linux/)
   asm/       enter/exit stubs, fault entry (global_asm!)
-  capi/      C ABI + generated C/C++ header
   runner/    standalone test runner (raw code blobs, small test programs)
   bench/     native vs Umi vs QBDI microbenchmarks
 ```
