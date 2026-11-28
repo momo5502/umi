@@ -469,7 +469,11 @@ impl Vcpu {
             _low: region.clone(),
             near: Mutex::new(Vec::new()),
         });
-        engine.vcpus.lock().unwrap().push(Arc::downgrade(&shared));
+        {
+            let mut list = engine.vcpus.lock().unwrap();
+            list.retain(|w| w.strong_count() > 0); // forget dropped vCPUs
+            list.push(Arc::downgrade(&shared));
+        }
         let mut vcpu = Vcpu {
             engine: engine.clone(),
             shared,
