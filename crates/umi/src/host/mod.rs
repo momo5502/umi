@@ -7,17 +7,27 @@ pub mod caps;
 #[path = "windows.rs"]
 mod os;
 
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod os;
+
 #[cfg(windows)]
+pub mod memory;
+#[cfg(target_os = "linux")]
+#[path = "linux_memory.rs"]
 pub mod memory;
 
 #[cfg(windows)]
+pub mod space;
+#[cfg(target_os = "linux")]
+#[path = "linux_space.rs"]
 pub mod space;
 
 #[cfg(windows)]
 pub mod veh;
 
-#[cfg(not(windows))]
-compile_error!("Umi currently supports only Windows x86-64 hosts (Linux is planned, see PLAN.md P3)");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("Umi supports Windows and Linux x86-64 hosts");
 
 pub use caps::{detect, HostCaps};
 

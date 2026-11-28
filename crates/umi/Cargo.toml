@@ -11,6 +11,9 @@ iced-x86 = { version = "1.21", default-features = false, features = ["std", "cod
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "block_encoder"] }
 windows-sys.workspace = true

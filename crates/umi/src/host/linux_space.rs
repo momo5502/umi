@@ -1,0 +1,308 @@
+//! Page-granular guest address space backed by Linux anonymous mappings.
+
+use super::memory::{host_prot, MemError};
+use crate::state::Prot;
+use core::ffi::c_void;
+use std::collections::BTreeMap;
+
+const PAGE: u64 = 0x1000;
+const GRANULE: u64 = PAGE;
+
+struct Reservation {
+    size: u64,
+    pages: u64,
+}
+
+#[derive(Default)]
+pub struct Space {
+    res: BTreeMap<u64, Reservation>,
+    pins: BTreeMap<u64, u64>,
+}
+
+fn errno() -> u32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
+fn release(base: u64, size: u64) {
+    unsafe { libc::munmap(base as *mut c_void, size as usize) };
+}
+
+impl Space {
+    fn chunks(&self, addr: u64, size: u64) -> Vec<(u64, u64)> {
+        let end = addr + size;
+        let mut out = Vec::new();
+        let mut p = addr;
+        while p < end {
+            let (&base, reservation) = self
+                .res
+                .range(..=p)
+                .next_back()
+                .expect("range outside our reservations");
+            let reservation_end = base + reservation.size;
+            assert!(p < reservation_end, "range outside our reservations");
+            let chunk_end = end.min(reservation_end);
+            out.push((p, chunk_end - p));
+            p = chunk_end;
+        }
+        out
+    }
+
+    fn reserve(&mut self, lo: u64, hi: u64) -> Result<(), MemError> {
+        let mut new = Vec::new();
+        let mut p = lo;
+        while p < hi {
+            if let Some((&base, reservation)) = self.res.range(..=p).next_back() {
+                if p < base + reservation.size {
+                    p = base + reservation.size;
+                    continue;
+                }
+            }
+            let gap_end = self
+                .res
+                .range(p..)
+                .next()
+                .map_or(hi, |(&base, _)| base.min(hi));
+            let size = gap_end - p;
+            let got = unsafe {
+                libc::mmap(
+                    p as *mut c_void,
+                    size as usize,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if got == libc::MAP_FAILED || got as u64 != p {
+                let error = errno();
+                if got != libc::MAP_FAILED {
+                    release(got as u64, size);
+                }
+                for base in new {
+                    let reservation = self.res.remove(&base).unwrap();
+                    release(base, reservation.size);
+                }
+                return Err(MemError("address range is in use by the host", error));
+            }
+            self.res.insert(p, Reservation { size, pages: 0 });
+            new.push(p);
+            p = gap_end;
+        }
+        Ok(())
+    }
+
+    fn pinned(&self, base: u64, size: u64) -> bool {
+        self.pins
+            .range(..base + size)
+            .next_back()
+            .is_some_and(|(_, &end)| end > base)
+    }
+
+    pub fn owns(&self, addr: u64) -> bool {
+        self.res
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(&base, reservation)| addr < base + reservation.size)
+    }
+
+    pub fn reserve_range(&mut self, addr: u64, size: u64) -> Result<(), MemError> {
+        let lo = addr & !(GRANULE - 1);
+        let hi = (addr + size + GRANULE - 1) & !(GRANULE - 1);
+        self.reserve(lo, hi)?;
+        let (mut merged_lo, mut merged_hi) = (lo, hi);
+        let touching: Vec<u64> = self
+            .pins
+            .range(..=hi)
+            .filter(|(_, &end)| end >= lo)
+            .map(|(&base, _)| base)
+            .collect();
+        for base in touching {
+            let end = self.pins.remove(&base).unwrap();
+            merged_lo = merged_lo.min(base);
+            merged_hi = merged_hi.max(end);
+        }
+        self.pins.insert(merged_lo, merged_hi);
+        Ok(())
+    }
+
+    pub fn release_range(&mut self, addr: u64, size: u64) {
+        let (lo, hi) = (
+            addr & !(GRANULE - 1),
+            (addr + size + GRANULE - 1) & !(GRANULE - 1),
+        );
+        let pins: Vec<(u64, u64)> = self
+            .pins
+            .range(..hi)
+            .filter(|(_, &end)| end > lo)
+            .map(|(&base, &end)| (base, end))
+            .collect();
+        for (base, end) in pins {
+            self.pins.remove(&base);
+            if base < lo {
+                self.pins.insert(base, lo);
+            }
+            if end > hi {
+                self.pins.insert(hi, end);
+            }
+        }
+        let empty: Vec<u64> = self
+            .res
+            .range(..hi)
+            .filter(|(&base, reservation)| base + reservation.size > lo && reservation.pages == 0)
+            .map(|(&base, _)| base)
+            .collect();
+        for base in empty {
+            let size = self.res[&base].size;
+            if !self.pinned(base, size) {
+                release(base, size);
+                self.res.remove(&base);
+            }
+        }
+    }
+
+    pub fn map(&mut self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
+        let lo = addr & !(GRANULE - 1);
+        let hi = (addr + size + GRANULE - 1) & !(GRANULE - 1);
+        self.reserve(lo, hi)?;
+        for (chunk_addr, chunk_size) in self.chunks(addr, size) {
+            if unsafe {
+                libc::mprotect(
+                    chunk_addr as *mut c_void,
+                    chunk_size as usize,
+                    host_prot(prot),
+                )
+            } != 0
+            {
+                let error = errno();
+                self.unmap(addr, chunk_addr - addr);
+                return Err(MemError(
+                    "mprotect failed while mapping guest memory",
+                    error,
+                ));
+            }
+            let base = self
+                .res
+                .range(..=chunk_addr)
+                .next_back()
+                .map(|(&base, _)| base)
+                .unwrap();
+            self.res.get_mut(&base).unwrap().pages += chunk_size / PAGE;
+        }
+        Ok(())
+    }
+
+    pub fn unmap(&mut self, addr: u64, size: u64) {
+        for (chunk_addr, chunk_size) in self.chunks(addr, size) {
+            unsafe {
+                libc::mprotect(
+                    chunk_addr as *mut c_void,
+                    chunk_size as usize,
+                    libc::PROT_NONE,
+                );
+                libc::madvise(
+                    chunk_addr as *mut c_void,
+                    chunk_size as usize,
+                    libc::MADV_DONTNEED,
+                );
+            }
+            let base = self
+                .res
+                .range(..=chunk_addr)
+                .next_back()
+                .map(|(&base, _)| base)
+                .unwrap();
+            let reservation = self.res.get_mut(&base).unwrap();
+            reservation.pages -= chunk_size / PAGE;
+            let (pages, reservation_size) = (reservation.pages, reservation.size);
+            if pages == 0 && !self.pinned(base, reservation_size) {
+                release(base, reservation_size);
+                self.res.remove(&base);
+            }
+        }
+    }
+
+    pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
+        for (chunk_addr, chunk_size) in self.chunks(addr, size) {
+            super::memory::protect(chunk_addr, chunk_size as usize, prot)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Space {
+    fn drop(&mut self) {
+        for (&base, reservation) in &self.res {
+            release(base, reservation.size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn vacant(size: u64) -> u64 {
+        let base = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                size as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        release(base as u64, size);
+        base as u64
+    }
+
+    #[test]
+    fn mappings_are_zeroed_and_do_not_replace_host_memory() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let size = PAGE * 2;
+        let addr = vacant(size);
+        let mut space = Space::default();
+        space.map(addr, size, Prot::RW).unwrap();
+        assert!(space.owns(addr));
+        assert!(space.owns(addr + size - 1));
+
+        let bytes = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, size as usize) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        bytes[0] = 0x5a;
+        bytes[size as usize - 1] = 0xa5;
+        space.unmap(addr, size);
+        assert!(!space.owns(addr));
+
+        let occupied = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                PAGE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(occupied, libc::MAP_FAILED);
+        let occupied_addr = occupied as u64;
+        unsafe { *(occupied_addr as *mut u8) = 0x3c };
+        assert!(space.map(occupied_addr, PAGE, Prot::RW).is_err());
+        assert_eq!(unsafe { *(occupied_addr as *const u8) }, 0x3c);
+        release(occupied_addr, PAGE);
+    }
+
+    #[test]
+    fn explicit_reservation_survives_mapping_until_released() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let addr = vacant(PAGE);
+        let mut space = Space::default();
+        space.reserve_range(addr, PAGE).unwrap();
+        space.map(addr, PAGE, Prot::RW).unwrap();
+        space.unmap(addr, PAGE);
+        assert!(space.owns(addr));
+        space.release_range(addr, PAGE);
+        assert!(!space.owns(addr));
+    }
+}
