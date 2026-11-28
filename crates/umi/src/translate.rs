@@ -65,12 +65,12 @@ pub struct Site {
     pub patch: u64,
     /// Mode of the block containing the site (link targets are in the same mode).
     pub mode: Mode,
+    /// The unlinked rel32 (to the site's dispatcher stub), recorded when the site is first patched.
+    pub orig: i32,
 }
 
 pub struct Block {
-    #[allow(dead_code)] // for invalidation by guest range (SMC, P1)
     pub guest_pc: u64,
-    #[allow(dead_code)]
     pub mode: Mode,
     /// Where the block's code starts (its IBL prologue); offsets are relative to this.
     pub start: u64,
@@ -80,6 +80,8 @@ pub struct Block {
     /// Host offset of each emitted instruction; parallel to `metas`.
     pub offsets: Vec<u32>,
     pub metas: Vec<Meta>,
+    /// No longer reachable (its code changed); kept until the next full flush.
+    pub dead: bool,
     /// Guest instructions of the block in order (what a counted block charges at entry).
     pub guest_pcs: Vec<u64>,
     /// Whether the block charges the instruction budget at entry.
@@ -1126,10 +1128,10 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
         let len = if code[off] == 0xE9 { 5 } else { 6 };
         let rel = (stub_ip as i64 - (at_ip as i64 + len as i64)) as i32;
         code[off + len - 4..off + len].copy_from_slice(&rel.to_le_bytes());
-        sites.push((*id, Site { kind: *kind, patch: (off + len - 4) as u64, mode }));
+        sites.push((*id, Site { kind: *kind, patch: (off + len - 4) as u64, mode, orig: 0 }));
     }
     for (kind, id) in &em.exits {
-        sites.push((*id, Site { kind: *kind, patch: 0, mode }));
+        sites.push((*id, Site { kind: *kind, patch: 0, mode, orig: 0 }));
     }
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));

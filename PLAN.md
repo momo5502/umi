@@ -63,9 +63,10 @@ doc is updated with the results.
       as `Exit::SegmentLoad` (M9). Open: fs:/gs: string ops.
 - [x] Far transitions 32↔64: far jmp/call (ptr16:32, m16:32, m16:64), retf, iretd/iretq (M2).
 - [~] SMC: writable code pages are host-write-protected; a guest store faults, invalidates (whole-cache
-      flush for now), single-steps the store from an untracked translation, and re-arms on the next
-      translation (M5). Open: per-page invalidation with unlinking, thrash/check mode, epoch reclaim
-      for multi-vCPU.
+      flush at first), single-steps the store from an untracked translation, and re-arms on the next
+      translation (M5). Now per page: code changes queue ranges to every vCPU, which drop only the
+      blocks on those pages (lookup/IBL entries removed, incoming links restored). Open: thrash/check
+      mode for pages written constantly, reclaiming dead blocks before a full flush.
 - [x] Hooks: exec address/range, global per-instruction, removal at the hook exit; exact budget; async stop (M4).
 - [x] ~~C ABI + C++ header~~: out of scope for umi (momo). A draft lived in commit 95249fb and was removed;
       bindings belong to sogen's umi backend.

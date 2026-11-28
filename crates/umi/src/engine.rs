@@ -63,8 +63,6 @@ struct Mapping {
 /// Guest memory at identity addresses. Shared by all vCPUs.
 pub struct Engine {
     maps: RwLock<BTreeMap<u64, Mapping>>,
-    /// Bumped by every change that may invalidate translations.
-    code_gen: AtomicU64,
     /// Writable guest pages holding translated code, made host-read-only so a guest store faults
     /// and invalidates (SMC, ARCHITECTURE §8).
     code_pages: Mutex<HashSet<u64>>,
@@ -92,7 +90,7 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), host_code: Default::default(), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), host_code: Default::default(), caps }))
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
@@ -125,9 +123,9 @@ impl Engine {
         self.forget_code_pages(addr, m.size);
         self.space.lock().unwrap().protect(addr, m.size, prot)?;
         m.prot = prot;
-        self.code_gen.fetch_add(1, Ordering::Release);
+        let size = m.size;
         drop(maps);
-        self.invalidate_vcpus(None);
+        self.invalidate(Some((addr, addr + size)), None);
         Ok(())
     }
 
@@ -136,9 +134,8 @@ impl Engine {
         let m = maps.remove(&addr).ok_or(Error::NotMapped)?;
         self.forget_code_pages(addr, m.size);
         self.space.lock().unwrap().unmap(addr, m.size);
-        self.code_gen.fetch_add(1, Ordering::Release);
         drop(maps);
-        self.invalidate_vcpus(None);
+        self.invalidate(Some((addr, addr + m.size)), None);
         Ok(())
     }
 
@@ -185,7 +182,6 @@ impl Engine {
                 let _ = memory::protect(page, PAGE as usize, m.prot);
             }
         }
-        self.code_gen.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -202,8 +198,7 @@ impl Engine {
     /// identity-mapped host accesses; this extends that to instruction fetches.
     pub fn set_host_code(&self, on: bool) {
         self.host_code.store(on, Ordering::Relaxed);
-        self.code_gen.fetch_add(1, Ordering::Release);
-        self.invalidate_vcpus(None);
+        self.invalidate(None, None);
     }
 
     /// Write guest memory regardless of guest protection, and invalidate translations.
@@ -219,21 +214,25 @@ impl Engine {
         drop(space);
         self.forget_code_pages(page_lo, page_hi - page_lo);
         if m.prot.contains(Prot::X) {
-            self.code_gen.fetch_add(1, Ordering::Release);
-            self.invalidate_vcpus(None);
+            self.invalidate(Some((addr, addr + data.len() as u64)), None);
         }
         Ok(())
     }
 
-    /// Make every running vCPU (except `except`) drop out of its translated code at its next block
-    /// boundary, so it notices `code_gen` and flushes. Each one is suspended while its direct links
-    /// are restored to their dispatcher stubs and its IBL tables reset; the suspension orders the
-    /// patch against its instruction fetches. A vCPU's own cache memory is only ever freed by
-    /// itself, so code it is still running stays valid.
-    pub(crate) fn invalidate_vcpus(&self, except: Option<*const VcpuShared>) {
+    /// Guest code in `range` (`None`: everything) changed. Every vCPU queues the range and drops
+    /// the affected translations at its next dispatcher entry (only those blocks, not its whole
+    /// cache). Running vCPUs other than `except` (the caller's own) are made to reach their
+    /// dispatcher: each is suspended while its direct links are restored to their dispatcher stubs
+    /// and its IBL tables reset; the suspension orders the patch against its instruction fetches.
+    /// A vCPU's own cache memory is only ever freed by itself, so code it is still running stays
+    /// valid.
+    pub(crate) fn invalidate(&self, range: Option<(u64, u64)>, except: Option<*const VcpuShared>) {
         let _serial = self.invalidation.lock().unwrap();
         // Allocate before suspending anyone: a suspended thread may hold the heap lock.
         let list: Vec<_> = self.vcpus.lock().unwrap().iter().filter_map(|w| w.upgrade()).collect();
+        for v in &list {
+            v.pending.lock().unwrap().push(range);
+        }
         for v in list {
             if Some(Arc::as_ptr(&v)) == except {
                 continue;
@@ -244,7 +243,7 @@ impl Engine {
 
     /// Store to guest memory as the guest would: requires write permission. Invalidates
     /// translations if the target is also executable.
-    /// `vcpu`: the storing vCPU (its own translations are flushed through `code_gen` anyway).
+    /// `vcpu`: the storing vCPU (it isn't unlinked: it is in its dispatcher).
     pub(crate) fn guest_store(&self, addr: u64, data: &[u8], vcpu: Option<*const VcpuShared>) -> Result<(), Fault> {
         let fault = Fault::Access { addr, access: Access::Write };
         let (_, m) = self.covering(addr, data.len() as u64).ok_or(fault)?;
@@ -258,8 +257,7 @@ impl Engine {
         // SAFETY: mapped, guest-writable, now host-writable memory.
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
         if m.prot.contains(Prot::X) {
-            self.code_gen.fetch_add(1, Ordering::Release);
-            self.invalidate_vcpus(vcpu);
+            self.invalidate(Some((addr, addr + data.len() as u64)), vcpu);
         }
         Ok(())
     }
@@ -317,7 +315,10 @@ pub struct Vcpu {
     mode: Mode,
     /// Code selectors that mean x86 and x64 for far transfers (Windows: 0x23 / 0x33).
     code_selectors: (u16, u16),
-    seen_gen: u64,
+    /// Guest page -> blocks with code on it (for per-page invalidation).
+    page_blocks: HashMap<u64, Vec<usize>>,
+    /// Block -> link sites patched to jump into it.
+    incoming: HashMap<usize, Vec<usize>>,
     policy: Policy,
     /// Total instruction budget beyond the current chunk (`None` = unlimited).
     budget: Option<u64>,
@@ -360,6 +361,8 @@ unsafe impl Sync for StopHandle {}
 
 /// The part of a vCPU other threads may touch (for invalidation).
 pub(crate) struct VcpuShared {
+    /// Changed guest code ranges this vCPU must drop translations for (`None` = everything).
+    pending: Mutex<Vec<Option<(u64, u64)>>>,
     /// Patched link jumps: (rel32 address, original rel32 pointing at the dispatcher stub).
     links: Mutex<Vec<(u64, i32)>>,
     /// The host thread inside `run`, if any (a real handle, owned).
@@ -398,7 +401,7 @@ impl VcpuShared {
         if let Some(h) = *thread {
             // SuspendThread is asynchronous: a GetThreadContext only returns once the thread has
             // actually stopped. If either fails, don't touch code it may be executing; it still
-            // flushes at its next dispatcher entry (via code_gen).
+            // drops the affected translations at its next dispatcher entry (via `pending`).
             if (unsafe { SuspendThread(h) }) == u32::MAX {
                 return;
             }
@@ -441,6 +444,8 @@ pub struct Stats {
     pub cache_flushes: u64,
     pub far_transfers: u64,
     pub smc_invalidations: u64,
+    /// Blocks dropped because their guest code changed (per-page invalidation).
+    pub blocks_invalidated: u64,
 }
 
 impl Vcpu {
@@ -474,6 +479,7 @@ impl Vcpu {
         c.exit_ptr = stubs.exit;
         let region = Arc::new(region);
         let shared = Arc::new(VcpuShared {
+            pending: Mutex::new(Vec::new()),
             links: Mutex::new(Vec::new()),
             thread: Mutex::new(None),
             ibl,
@@ -501,7 +507,8 @@ impl Vcpu {
             sites: Vec::new(),
             mode: Mode::X64,
             code_selectors: (0x23, 0x33),
-            seen_gen: engine.code_gen.load(Ordering::Acquire),
+            page_blocks: HashMap::new(),
+            incoming: HashMap::new(),
             policy: Policy::default(),
             budget: None,
             hook_skip: None,
@@ -509,7 +516,8 @@ impl Vcpu {
             next_hook: 1,
             stoppable: false,
             smc_retries: 0,
-            translated_selectors: [0; 6],
+            // The defaults (CS = the x64 selector): no spurious flush on the first run.
+            translated_selectors: { let mut s = CpuState::default().sel; s[1] = 0x33; s },
             stats: Stats::default(),
         };
         vcpu.reset_ibl();
@@ -686,6 +694,8 @@ impl Vcpu {
     /// Drop every translation.
     pub fn flush(&mut self) {
         self.fix_saved_fip();
+        self.page_blocks.clear();
+        self.incoming.clear();
         self.blocks.clear();
         self.by_guest.clear();
         self.by_host.clear();
@@ -796,8 +806,19 @@ impl Vcpu {
                 metas: out.metas,
                 guest_pcs: out.guest_pcs,
                 counted: out.counted,
+                dead: false,
             });
             self.by_host.insert(host, id);
+            {
+                let b = &self.blocks[id];
+                let first = b.guest_pcs.first().copied().unwrap_or(pc) & !(PAGE - 1);
+                let last = b.guest_pcs.last().map_or(pc, |&l| l + 15);
+                let mut page = first;
+                while page <= last {
+                    self.page_blocks.entry(page).or_default().push(id);
+                    page += PAGE;
+                }
+            }
             if temp.is_none() {
                 self.by_guest.insert((pc, mode), id);
                 // IBL entry for the low 16 bits of the guest pc: the block's checking prologue.
@@ -805,6 +826,61 @@ impl Vcpu {
                 unsafe { *(e as *mut u64) = host };
             }
             return Ok(host + u64::from(out.entry_offset));
+        }
+    }
+
+    fn block_id_at_host(&self, host_pc: u64) -> Option<usize> {
+        let (_, &b) = self.by_host.range(..=host_pc).next_back()?;
+        let blk = &self.blocks[b];
+        (host_pc < blk.start + u64::from(blk.size)).then_some(b)
+    }
+
+    /// Apply queued code changes: drop exactly the translations with code in the changed ranges.
+    fn drain_invalidations(&mut self) {
+        let pending = core::mem::take(&mut *self.shared.pending.lock().unwrap());
+        if pending.iter().any(Option::is_none) {
+            self.flush();
+            return;
+        }
+        for (lo, hi) in pending.into_iter().flatten() {
+            let mut page = lo & !(PAGE - 1);
+            while page < hi {
+                for id in self.page_blocks.remove(&page).unwrap_or_default() {
+                    self.kill_block(id);
+                }
+                page += PAGE;
+            }
+        }
+    }
+
+    /// Make a block unreachable: out of the lookup and IBL tables, and every link into it restored
+    /// to its dispatcher stub. Its code stays in place (it may be on the stack of execution right
+    /// now) until the next full flush.
+    fn kill_block(&mut self, id: usize) {
+        if self.blocks[id].dead {
+            return;
+        }
+        // The saved x87 FIP may point into this block: map it to the guest PC while we can.
+        self.fix_saved_fip();
+        let (pc, mode, start) = (self.blocks[id].guest_pc, self.blocks[id].mode, self.blocks[id].start);
+        self.blocks[id].dead = true;
+        self.stats.blocks_invalidated += 1;
+        if self.by_guest.get(&(pc, mode)) == Some(&id) {
+            self.by_guest.remove(&(pc, mode));
+        }
+        let e = (self.shared.ibl[mode as usize] + (pc & 0xFFFF) * 8) as *mut u64;
+        // SAFETY: the table lies in our low region; we are in the dispatcher.
+        unsafe {
+            if *e == start {
+                *e = self.shared.ibl_miss[mode as usize];
+            }
+        }
+        for site in self.incoming.remove(&id).unwrap_or_default() {
+            let s = self.sites[site];
+            if s.orig != 0 {
+                // SAFETY: a link rel32 in our cache; this thread is in the dispatcher.
+                unsafe { core::ptr::write_unaligned(s.patch as *mut i32, s.orig) };
+            }
         }
     }
 
@@ -824,9 +900,15 @@ impl Vcpu {
         let mut links = self.shared.links.lock().unwrap();
         // SAFETY: `p` is the rel32 field of a link jump inside our cache.
         let original = unsafe { core::ptr::read_unaligned(p as *const i32) };
+        if self.sites[site].orig == 0 {
+            self.sites[site].orig = original;
+        }
         links.push((p, original));
         unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
         drop(links);
+        if let Some(target) = self.block_id_at_host(target_host) {
+            self.incoming.entry(target).or_default().push(site);
+        }
         memory::flush_icache(p, 4);
         self.stats.links_patched += 1;
     }
@@ -879,11 +961,7 @@ impl Vcpu {
         self.refill();
         let mut temp: Option<Temp> = None;
         loop {
-            let gen = self.engine.code_gen.load(Ordering::Acquire);
-            if gen != self.seen_gen {
-                self.flush();
-                self.seen_gen = gen;
-            }
+            self.drain_invalidations();
             if self.stop_flag().swap(0, Ordering::AcqRel) != 0 {
                 return Exit::Stopped;
             }
@@ -1362,7 +1440,8 @@ impl Vcpu {
         };
         if let Fault::Access { addr, access: Access::Write } = fault {
             if self.engine.smc_fault(addr) {
-                self.engine.invalidate_vcpus(Some(Arc::as_ptr(&self.shared)));
+                let page = addr & !(PAGE - 1);
+                self.engine.invalidate(Some((page, page + PAGE)), Some(Arc::as_ptr(&self.shared)));
                 self.state_mut().rip = meta.guest_pc;
                 self.smc_retries = 0;
                 return Err(());

@@ -119,3 +119,41 @@ fn data_writes_near_code_keep_working() {
     assert_eq!(g.cpu.state().gpr[reg::RAX], 200);
     let _ = &g.engine;
 }
+
+#[test]
+fn invalidation_is_per_page() {
+    // A loop on an RX page calls a function on a separate RWX page and rewrites that function's
+    // immediate each iteration. Only the function's block may be retranslated; the loop keeps its
+    // translations and links, and the cache is never flushed.
+    let base = 0x0950_0000u64;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1000, Prot::RX).unwrap();
+    engine.map(base + 0x1000, 0x1000, Prot::RWX).unwrap();
+    engine.map(base + 0x2_0000, 0x1_0000, Prot::RW).unwrap();
+    let f = base + 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut top = a.create_label();
+    a.xor(ebx, ebx).unwrap();
+    a.mov(esi, 200).unwrap();
+    a.mov(rdi, f + 1).unwrap(); // f's imm32
+    a.set_label(&mut top).unwrap();
+    a.mov(rax, f).unwrap();
+    a.call(rax).unwrap();
+    a.add(rbx, rax).unwrap();
+    a.add(dword_ptr(rdi), 1).unwrap(); // rewrite f
+    a.dec(esi).unwrap();
+    a.jnz(top).unwrap();
+    a.syscall().unwrap();
+    engine.write(base, &a.assemble(base).unwrap()).unwrap();
+    engine.write(f, &[0xB8, 0, 0, 0, 0, 0xC3]).unwrap(); // mov eax, imm32 ; ret
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    cpu.state_mut().rip = base;
+    cpu.state_mut().gpr[reg::RSP] = base + 0x2_FF00;
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RBX], (0..200u64).sum::<u64>());
+    let s = cpu.stats;
+    assert_eq!(s.cache_flushes, 0, "{s:?}");
+    // f is retranslated once per rewrite (plus the single-stepped store); the loop's blocks aren't.
+    assert!(s.blocks_translated < 200 * 3 + 10, "{s:?}");
+    assert!(s.smc_invalidations >= 200);
+}
