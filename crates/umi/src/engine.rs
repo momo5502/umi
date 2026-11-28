@@ -85,8 +85,8 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Result<Arc<Engine>, Error> {
         let caps = crate::host::detect();
-        if !caps.osxsave || caps.xsave_size == 0 || caps.xsave_size as usize > XSAVE_CAPACITY || !caps.xsaveopt {
-            return Err(Error::UnsupportedHost("OS-enabled XSAVE/XSAVEOPT with a <= 16 KiB area is required"));
+        if !caps.osxsave || caps.xsave_size == 0 || caps.xsave_size as usize > XSAVE_CAPACITY {
+            return Err(Error::UnsupportedHost("OS-enabled XSAVE with a <= 16 KiB area is required"));
         }
         match caps.user_shadow_stack {
             Some(false) => {}
@@ -561,7 +561,7 @@ impl Vcpu {
         let cache_lo = stub_lo + STUB_AREA;
         let mut stub_bump = Bump::new(stub_lo, cache_lo);
         let ctx_addr = ctx as u64;
-        let stubs = stubs::build(ctx_addr, &mut |a: &mut CodeAssembler, labels: &[CodeLabel]| {
+        let stubs = stubs::build(ctx_addr, engine.caps.xsaveopt, &mut |a: &mut CodeAssembler, labels: &[CodeLabel]| {
             emit_into(&mut stub_bump, a, labels).expect("stub area exhausted")
         });
         let mut miss = [0u64; 2];

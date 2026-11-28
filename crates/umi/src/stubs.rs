@@ -43,7 +43,8 @@ fn far_jmp_mem(a: &mut CodeAssembler, ptr: u64) {
 
 pub(crate) type Emit<'a> = &'a mut dyn FnMut(&mut CodeAssembler, &[CodeLabel]) -> (u64, Vec<u64>);
 
-pub fn build(ctx: u64, emit: Emit) -> Stubs {
+/// `xsaveopt`: the host supports XSAVEOPT (else the exit stub uses plain XSAVE).
+pub fn build(ctx: u64, xsaveopt: bool, emit: Emit) -> Stubs {
     let c = |off: u64| abs64(ctx + off);
 
     let enter_body = || {
@@ -104,7 +105,11 @@ pub fn build(ctx: u64, emit: Emit) -> Stubs {
     a.set_label(&mut tail).unwrap();
     a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
     a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
-    a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+    if xsaveopt {
+        a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+    } else {
+        a.xsave64(ptr(ctx + OFF_XSAVE)).unwrap();
+    }
     for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
         a.mov(rax, c(OFF_HOST_STACK_BOUNDS + i as u64 * 8)).unwrap();
         a.mov(qword_ptr(f).gs(), rax).unwrap();
