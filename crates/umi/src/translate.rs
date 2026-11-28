@@ -66,7 +66,8 @@ pub struct Site {
     /// Mode of the block containing the site (link targets are in the same mode).
     pub mode: Mode,
     /// The unlinked rel32 (to the site's dispatcher stub), recorded when the site is first patched.
-    pub orig: i32,
+    /// (It can legitimately be 0: a stub right behind its jump.)
+    pub orig: Option<i32>,
 }
 
 pub struct Block {
@@ -82,6 +83,8 @@ pub struct Block {
     pub metas: Vec<Meta>,
     /// No longer reachable (its code changed); kept until the next full flush.
     pub dead: bool,
+    /// End of the guest bytes it was translated from (exclusive; 0 = none, e.g. a hook-only block).
+    pub source_end: u64,
     /// Guest instructions of the block in order (what a counted block charges at entry).
     pub guest_pcs: Vec<u64>,
     /// Whether the block charges the instruction budget at entry.
@@ -154,6 +157,8 @@ pub struct Output {
     pub counted: bool,
     /// Offset of the normal entry (after the IBL check prologue at offset 0).
     pub entry_offset: u32,
+    /// End of the guest source bytes the block was translated from (exclusive; 0 = none).
+    pub source_end: u64,
 }
 
 const R_RCX: u8 = 1 << SPILL_RCX;
@@ -173,6 +178,8 @@ struct Em<'a> {
     consts: Vec<(CodeLabel, u64)>,
     /// The block's normal entry, after the IBL prologue.
     entry: Option<CodeLabel>,
+    /// End of the guest bytes decoded for this block (exclusive).
+    source_end: u64,
 }
 
 impl<'a> Em<'a> {
@@ -187,6 +194,7 @@ impl<'a> Em<'a> {
             next_site: env.first_site,
             consts: Vec::new(),
             entry: None,
+            source_end: 0,
         }
     }
 
@@ -868,6 +876,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         let next = ins.next_ip();
         count += 1;
         guest_pcs.push(ip);
+        em.source_end = em.source_end.max(next);
 
         if let Some(reason) = unsupported_reason(&ins) {
             em.exit_site(ip, Exit::Unsupported { pc: ip, reason }, ip);
@@ -1128,15 +1137,15 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
         let len = if code[off] == 0xE9 { 5 } else { 6 };
         let rel = (stub_ip as i64 - (at_ip as i64 + len as i64)) as i32;
         code[off + len - 4..off + len].copy_from_slice(&rel.to_le_bytes());
-        sites.push((*id, Site { kind: *kind, patch: (off + len - 4) as u64, mode, orig: 0 }));
+        sites.push((*id, Site { kind: *kind, patch: (off + len - 4) as u64, mode, orig: None }));
     }
     for (kind, id) in &em.exits {
-        sites.push((*id, Site { kind: *kind, patch: 0, mode, orig: 0 }));
+        sites.push((*id, Site { kind: *kind, patch: 0, mode, orig: None }));
     }
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
     let entry_offset = em.entry.map_or(0, |l| (res.label_ip(&l).unwrap() - host_ip) as u32);
-    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset })
+    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end })
 }
 
 /// The IBL miss stub for `mode` (target in RCX, RAX/RCX spilled): what empty table entries point to.

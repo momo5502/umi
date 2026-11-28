@@ -329,6 +329,8 @@ pub struct Vcpu {
     stoppable: bool,
     /// Consecutive retries of a store whose code protection another vCPU removed.
     smc_retries: u32,
+    /// Code pages a faulting store is about to modify: invalidated after the store retires.
+    deferred_smc: Vec<(u64, u64)>,
     /// Selector values the current translations were made with.
     translated_selectors: [u16; 6],
     pub stats: Stats,
@@ -398,7 +400,9 @@ impl VcpuShared {
         // from leaving/entering `run` (it takes this lock around run).
         let mut links = self.links.lock().unwrap();
         let thread = self.thread.lock().unwrap();
-        if let Some(h) = *thread {
+        // An idle vCPU needs nothing here: it drains its queue when `run` starts.
+        let Some(h) = *thread else { return };
+        {
             // SuspendThread is asynchronous: a GetThreadContext only returns once the thread has
             // actually stopped. If either fails, don't touch code it may be executing; it still
             // drops the affected translations at its next dispatcher entry (via `pending`).
@@ -412,7 +416,7 @@ impl VcpuShared {
                 return;
             }
         }
-        let suspended = thread.is_some();
+        let suspended = true;
         for &(p, rel) in links.iter() {
             // SAFETY: a link rel32 inside the vCPU's cache; its thread is suspended or not in run.
             unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
@@ -517,6 +521,7 @@ impl Vcpu {
             next_hook: 1,
             stoppable: false,
             smc_retries: 0,
+            deferred_smc: Vec::new(),
             // The defaults (CS = the x64 selector): no spurious flush on the first run.
             translated_selectors: { let mut s = CpuState::default().sel; s[1] = 0x33; s },
             stats: Stats::default(),
@@ -710,6 +715,10 @@ impl Vcpu {
 
     fn lookup_or_translate(&mut self, pc: u64, mode: Mode) -> Result<u64, Exit> {
         if let Some(&b) = self.by_guest.get(&(pc, mode)) {
+            // (Re)install the IBL entry: it may have been reset or taken by a colliding block.
+            let e = (self.shared.ibl[mode as usize] + (pc & 0xFFFF) * 8) as *mut u64;
+            // SAFETY: the table lies in our low region; we are in the dispatcher.
+            unsafe { *e = self.blocks[b].start };
             return Ok(self.blocks[b].host);
         }
         self.translate_block(pc, mode, None)
@@ -808,12 +817,14 @@ impl Vcpu {
                 guest_pcs: out.guest_pcs,
                 counted: out.counted,
                 dead: false,
+                source_end: out.source_end,
             });
             self.by_host.insert(host, id);
             {
                 let b = &self.blocks[id];
-                let first = b.guest_pcs.first().copied().unwrap_or(pc) & !(PAGE - 1);
-                let last = b.guest_pcs.last().map_or(pc, |&l| l + 15);
+                // Exactly the pages the decoded source bytes touch.
+                let first = pc & !(PAGE - 1);
+                let last = if b.source_end > pc { b.source_end - 1 } else { pc };
                 let mut page = first;
                 while page <= last {
                     self.page_blocks.entry(page).or_default().push(id);
@@ -878,9 +889,9 @@ impl Vcpu {
         }
         for site in self.incoming.remove(&id).unwrap_or_default() {
             let s = self.sites[site];
-            if s.orig != 0 {
+            if let Some(orig) = s.orig {
                 // SAFETY: a link rel32 in our cache; this thread is in the dispatcher.
-                unsafe { core::ptr::write_unaligned(s.patch as *mut i32, s.orig) };
+                unsafe { core::ptr::write_unaligned(s.patch as *mut i32, orig) };
                 memory::flush_icache(s.patch, 4);
             }
         }
@@ -902,8 +913,8 @@ impl Vcpu {
         let mut links = self.shared.links.lock().unwrap();
         // SAFETY: `p` is the rel32 field of a link jump inside our cache.
         let original = unsafe { core::ptr::read_unaligned(p as *const i32) };
-        if self.sites[site].orig == 0 {
-            self.sites[site].orig = original;
+        if self.sites[site].orig.is_none() {
+            self.sites[site].orig = Some(original);
         }
         links.push((p, original));
         unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
@@ -963,6 +974,13 @@ impl Vcpu {
         self.refill();
         let mut temp: Option<Temp> = None;
         loop {
+            // A store into code just retired (the one-instruction retry): now invalidate everyone
+            // (ourselves included, through our own queue), before the guest's next instruction.
+            if !self.deferred_smc.is_empty() && temp.is_none() {
+                for range in core::mem::take(&mut self.deferred_smc) {
+                    self.engine.invalidate(Some(range), Some(Arc::as_ptr(&self.shared)));
+                }
+            }
             self.drain_invalidations();
             if self.stop_flag().swap(0, Ordering::AcqRel) != 0 {
                 return Exit::Stopped;
@@ -1442,8 +1460,11 @@ impl Vcpu {
         };
         if let Fault::Access { addr, access: Access::Write } = fault {
             if self.engine.smc_fault(addr) {
+                // The page is writable again, but nobody is told yet: invalidating before the store
+                // retires would let a peer retranslate the old bytes and run them after the guest
+                // published the change. `run_inner` invalidates once the retried store is done.
                 let page = addr & !(PAGE - 1);
-                self.engine.invalidate(Some((page, page + PAGE)), Some(Arc::as_ptr(&self.shared)));
+                self.deferred_smc.push((page, page + PAGE));
                 self.state_mut().rip = meta.guest_pc;
                 self.smc_retries = 0;
                 return Err(());

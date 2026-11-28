@@ -82,3 +82,46 @@ fn fxsave64_preserves_the_native_absent_fip_result() {
     let expected = if native_fip == 0 || native_fip == sentinel { native_fip } else { guest_fip };
     assert_eq!(u64::from_le_bytes(actual), expected);
 }
+
+#[test]
+fn selective_block_invalidation_remaps_the_saved_x87_fip() {
+    let base = 0x0e1a_0000;
+    let save = base + 0x1000;
+    let area = base + 0x1_0000;
+    let stack = base + 0x2_0000;
+    let sentinel = 0x0123_4567_89ab_cdef;
+    let native_fip = native_fxsave64_fip(sentinel);
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x2000, Prot::RX).unwrap();
+    engine.map(area, 0x1000, Prot::RW).unwrap();
+    engine.map(stack, 0x1000, Prot::RW).unwrap();
+    engine.write(area + 8, &sentinel.to_le_bytes()).unwrap();
+
+    let mut first = CodeAssembler::new(64).unwrap();
+    let mut fld = first.create_label();
+    first.set_label(&mut fld).unwrap();
+    first.fld1().unwrap();
+    first.syscall().unwrap();
+    let result = first.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+    let guest_fip = result.label_ip(&fld).unwrap();
+    engine.write(base, &result.inner.code_buffer).unwrap();
+    let mut second = CodeAssembler::new(64).unwrap();
+    second.mov(rbx, area).unwrap();
+    second.fxsave64(ptr(rbx)).unwrap();
+    second.fstp(st0).unwrap();
+    second.syscall().unwrap();
+    engine.write(save, &second.assemble(save).unwrap()).unwrap();
+
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    cpu.state_mut().rip = base;
+    cpu.state_mut().gpr[reg::RSP] = stack + 0x0f00;
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    engine.write(base, &[0x90]).unwrap(); // queue only the block holding FLD1
+    cpu.state_mut().rip = save;
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+
+    let mut actual = [0; 8];
+    engine.read(area + 8, &mut actual).unwrap();
+    let expected = if native_fip == 0 || native_fip == sentinel { native_fip } else { guest_fip };
+    assert_eq!(u64::from_le_bytes(actual), expected);
+}
