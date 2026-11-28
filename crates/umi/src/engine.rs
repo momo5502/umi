@@ -740,7 +740,7 @@ pub(crate) struct VcpuShared {
     /// Patched link jumps: rel32 address -> original rel32 (pointing at the dispatcher stub).
     links: Mutex<HashMap<u64, i32>>,
     /// The host thread inside `run`, if any (a real handle, owned).
-    thread: Mutex<Option<windows_sys::Win32::Foundation::HANDLE>>,
+    thread: Mutex<Option<crate::host::thread::Thread>>,
     ibl: [u64; 2],
     ibl_miss: [u64; 2],
     /// Keep the memory the addresses above point into alive as long as anyone can reach this
@@ -749,10 +749,6 @@ pub(crate) struct VcpuShared {
     near: Mutex<Vec<Arc<NearRegion>>>,
 }
 
-// SAFETY: the raw handle and addresses are only used under the mutexes / for atomic-free patching
-// of memory owned by the vCPU's region, which outlives this struct's users (`Vcpu` holds an Arc).
-unsafe impl Send for VcpuShared {}
-unsafe impl Sync for VcpuShared {}
 
 impl VcpuShared {
     fn reset_ibl(&self) {
@@ -767,31 +763,15 @@ impl VcpuShared {
 
     /// Undo all direct links and reset the IBL tables; suspends the vCPU's thread meanwhile.
     fn unlink_all(&self) {
-        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
         // Holding `links` keeps the vCPU from patching concurrently; holding `thread` keeps it
         // from leaving/entering `run` (it takes this lock around run).
         let mut links = self.links.lock().unwrap();
         let thread = self.thread.lock().unwrap();
         // An idle vCPU needs nothing here: it drains its queue when `run` starts.
-        let Some(h) = *thread else { return };
-        {
-            // SuspendThread is asynchronous: a GetThreadContext only returns once the thread has
-            // actually stopped. If either fails, don't touch code it may be executing; it still
-            // drops the affected translations at its next dispatcher entry (via `pending`).
-            if (unsafe { SuspendThread(h) }) == u32::MAX {
-                return;
-            }
-            // GetThreadContext needs a 16-byte aligned CONTEXT (windows-sys only guarantees 8).
-            #[repr(C, align(16))]
-            struct Aligned(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
-            let mut ctx: Aligned = unsafe { core::mem::zeroed() };
-            ctx.0.ContextFlags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
-            if unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(h, &mut ctx.0) } == 0 {
-                unsafe { ResumeThread(h) };
-                return;
-            }
-        }
-        let suspended = true;
+        let Some(t) = thread.as_ref() else { return };
+        // If the thread can't be stopped, don't touch code it may be executing; it still drops the
+        // affected translations at its next dispatcher entry (via `pending`).
+        let Some(_suspended) = t.suspend() else { return };
         for (&p, &rel) in links.iter() {
             // SAFETY: a link rel32 inside the vCPU's cache; its thread is suspended or not in run.
             unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
@@ -799,9 +779,6 @@ impl VcpuShared {
         }
         links.clear();
         self.reset_ibl();
-        if suspended {
-            unsafe { ResumeThread(thread.unwrap()) };
-        }
     }
 }
 
@@ -2021,21 +1998,14 @@ struct ThreadRegistration<'a>(&'a VcpuShared);
 
 impl<'a> ThreadRegistration<'a> {
     fn new(shared: &'a VcpuShared) -> Self {
-        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
-        let mut h: windows_sys::Win32::Foundation::HANDLE = core::ptr::null_mut();
-        // SAFETY: duplicating the pseudo handle of the current thread into a real one.
-        let ok = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, DUPLICATE_SAME_ACCESS) };
-        *shared.thread.lock().unwrap() = (ok != 0).then_some(h);
+        *shared.thread.lock().unwrap() = crate::host::thread::Thread::current();
         ThreadRegistration(shared)
     }
 }
 
 impl Drop for ThreadRegistration<'_> {
     fn drop(&mut self) {
-        if let Some(h) = self.0.thread.lock().unwrap().take() {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
-        }
+        drop(self.0.thread.lock().unwrap().take());
     }
 }
 

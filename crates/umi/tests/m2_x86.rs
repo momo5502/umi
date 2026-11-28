@@ -279,3 +279,29 @@ fn same_pc_in_both_modes() {
     assert_eq!(g.cpu.run(), Exit::Fault { pc: g.code + 4, fault: Fault::InvalidOpcode });
     assert_eq!(r32(&g, reg::RAX), 0, "x64 decodes 40 90 as a REX-prefixed nop");
 }
+
+#[cfg(target_os = "linux")]
+fn host_data_selectors() -> (u16, u16) {
+    let (ds_value, es_value): (u16, u16);
+    unsafe {
+        core::arch::asm!("mov {0:x}, ds", out(reg) ds_value, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {0:x}, es", out(reg) es_value, options(nomem, nostack, preserves_flags));
+    }
+    (ds_value, es_value)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x86_run_preserves_host_data_selectors() {
+    let before = host_data_selectors();
+    let mut g = guest(
+        0x0270_0000,
+        |a, _| {
+            a.sysenter().unwrap();
+            vec![]
+        },
+        None,
+    );
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(host_data_selectors(), before);
+}

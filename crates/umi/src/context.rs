@@ -75,7 +75,9 @@ pub const OFF_HOST_TARGET: u64 = offset_of!(Context, host_target) as u64;
 pub const OFF_XSAVE_MASK: u64 = offset_of!(Context, xsave_mask) as u64;
 pub const OFF_IBL_TARGET: u64 = offset_of!(Context, ibl_target) as u64;
 pub const OFF_FAR_PTR: u64 = offset_of!(Context, far_ptr) as u64;
+#[cfg(windows)]
 pub const OFF_GUEST_STACK_BOUNDS: u64 = offset_of!(Context, guest_stack_bounds) as u64;
+#[cfg(windows)]
 pub const OFF_HOST_STACK_BOUNDS: u64 = offset_of!(Context, host_stack_bounds) as u64;
 pub const OFF_SPILL: u64 = offset_of!(Context, spill) as u64;
 pub const OFF_EXIT_PTR: u64 = offset_of!(Context, exit_ptr) as u64;

@@ -25,6 +25,11 @@ pub mod space;
 
 #[cfg(windows)]
 pub mod veh;
+#[cfg(target_os = "linux")]
+#[path = "linux_signal.rs"]
+pub mod veh;
+
+pub mod thread;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("Umi supports Windows and Linux x86-64 hosts");
