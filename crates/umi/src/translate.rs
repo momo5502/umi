@@ -658,6 +658,35 @@ impl<'a> Em<'a> {
         });
     }
 
+    /// `rd/wr{fs,gs}base`: the guest's segment bases live in the context, not in the host's registers. The 32-bit
+    /// forms read the low half and write a zero-extended value, like the hardware.
+    fn segment_base_access(&mut self, pc: u64, ins: &Instruction) {
+        let is_fs = matches!(ins.mnemonic(), Mnemonic::Rdfsbase | Mnemonic::Wrfsbase);
+        let write = matches!(ins.mnemonic(), Mnemonic::Wrfsbase | Mnemonic::Wrgsbase);
+        let slot = self.env.ctx + if is_fs { OFF_FS_BASE } else { OFF_GS_BASE };
+        let reg = ins.op0_register();
+        let wide = reg.is_gpr64();
+        let index = reg.full_register().number() - Register::RAX.number();
+        self.op(pc, 0, |a| {
+            if wide {
+                let r = crate::stubs::gpr64(index);
+                if write {
+                    a.mov(qword_ptr(slot), r).unwrap();
+                } else {
+                    a.mov(r, qword_ptr(slot)).unwrap();
+                }
+            } else {
+                let r = gpr32(index);
+                if write {
+                    a.mov(dword_ptr(slot), r).unwrap();
+                    a.mov(dword_ptr(slot + 4), 0).unwrap();
+                } else {
+                    a.mov(r, dword_ptr(slot)).unwrap();
+                }
+            }
+        });
+    }
+
     /// Check mode: jump to a stub (emitted in `finish`, once the block's extent is known) that
     /// compares the guest bytes `[from, source_end)` with the snapshot, and continue here.
     fn check_point(&mut self, pc: u64, from: u64) {
@@ -916,13 +945,17 @@ fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
         return Some("segment register operand");
     }
     match ins.mnemonic() {
-        Rdfsbase | Rdgsbase | Wrfsbase | Wrgsbase | Swapgs | Lfs | Lgs | Lss | Les | Lds => Some("segment base/selector instruction"),
+        Swapgs | Lfs | Lgs | Lss | Les | Lds => Some("segment base/selector instruction"),
         // These read the *host's* descriptor tables and system registers.
         Lar | Lsl | Verr | Verw | Sgdt | Sidt | Sldt | Str | Smsw => Some("descriptor-table / system-register instruction"),
         Xbegin | Xabort | Xend => Some("transactional memory"),
         Enclu | Enclv => Some("SGX"),
         _ => None,
     }
+}
+
+fn gpr32(i: usize) -> AsmRegister32 {
+    [eax, ecx, edx, ebx, esp, ebp, esi, edi, r8d, r9d, r10d, r11d, r12d, r13d, r14d, r15d][i]
 }
 
 /// Whether the instruction writes memory (explicitly or implicitly: push, call, REP stores, ...).
@@ -1010,6 +1043,15 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         guest_pcs.push(ip);
         em.source_end = em.source_end.max(next);
 
+        if matches!(ins.mnemonic(), Rdfsbase | Rdgsbase | Wrfsbase | Wrgsbase) {
+            em.segment_base_access(ip, &ins);
+            ip = next;
+            if next >= page_end || count == max_insns {
+                fallthrough = Some(next);
+                break;
+            }
+            continue;
+        }
         if let Some(reason) = unsupported_reason(&ins) {
             em.exit_site(ip, Exit::Unsupported { pc: ip, reason }, ip);
             break;

@@ -1,5 +1,5 @@
 //! Changing hooks and traps on a warm cache: only the affected translations change, and the
-//! change takes effect at once. Addresses 0x0C00_0000..0x0C30_0000.
+//! change takes effect at once. Addresses 0x0C00_0000..0x0C40_0000.
 
 use iced_x86::code_asm::*;
 use std::sync::Arc;
@@ -99,4 +99,22 @@ fn empty_and_top_of_address_space_hook_ranges() {
     for h in [a, b, c] {
         cpu.remove_exec_hook(h);
     }
+}
+
+#[test]
+fn removing_the_hook_that_just_fired_then_stopping_keeps_every_instruction() {
+    let base = 0x0C30_0000;
+    let (_e, mut cpu) = guest(base, |a| {
+        // mov eax, 1; add eax, 1; add eax, 1; syscall (the short add encodings)
+        a.db(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x83, 0xC0, 0x01, 0x0F, 0x05]).unwrap();
+    });
+    cpu.set_stoppable(true);
+    let h = cpu.add_exec_hook(base + 5, base + 11);
+    assert_eq!(run_from(&mut cpu, base), Exit::Hook { pc: base + 5 });
+    assert_eq!(cpu.run(), Exit::Hook { pc: base + 8 });
+    cpu.remove_exec_hook(h);
+    cpu.stop_handle().stop();
+    assert_eq!(cpu.run(), Exit::Stopped);
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RAX], 3);
 }
