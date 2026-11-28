@@ -194,8 +194,11 @@ recovery metadata (§10).
   at a 64-bit trampoline (`jmp far [ctx.far]`), or exits and re-enters through `enter32`.
 - **Guest stack faults (omp probe):** a fault with garbage RSP terminates the process before VEH runs.
   A fault near a guard page works when the enter/exit stubs swap TEB StackBase/StackLimit/DeallocationStack
-  to the guest stack bounds. That swap is the plan of record. Behavior with garbage RSP waits on momo's
-  decision (contract C vs. check B).
+  to the guest stack bounds. That swap is the plan of record.
+- **Decided (momo, 2026-11-28): native-stack contract.** The guest must have a usable stack whenever a
+  fault can occur. A fault with an unmapped or exhausted RSP may terminate the host process, just as it
+  would natively. A controlled-failure mode (B) is a possible later opt-in. It would have to cover every
+  architectural SP change, page accessibility and exception-entry headroom, and it needs its own proof.
 - **Fallback** if a host forbids compat mode: lower 32-bit blocks into 64-bit code with explicit 32-bit
   address wrap, stack widths and legacy semantics. That is slower but contained in the translator.
   FEX's CS-descriptor-driven decode is the reference.
