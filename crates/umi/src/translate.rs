@@ -54,6 +54,9 @@ pub enum SiteKind {
     /// Block-entry budget check failed: the block at `pc` needs `n` more instructions than remain.
     /// Nothing of the block has executed.
     Budget { pc: u64, n: usize },
+    /// A check-mode source check failed: the block's guest bytes in `[lo, hi)` changed. Resume at
+    /// `pc` (the block start, or the instruction after the store that changed them).
+    CheckFail { pc: u64, lo: u64, hi: u64 },
     /// Block-entry stop poll saw a stop request. Nothing of the block has executed.
     Stop { pc: u64 },
 }
@@ -85,6 +88,8 @@ pub struct Block {
     pub dead: bool,
     /// End of the guest bytes it was translated from (exclusive; 0 = none, e.g. a hook-only block).
     pub source_end: u64,
+    /// Check mode: the source bytes as translated (empty otherwise).
+    pub snapshot: Vec<u8>,
     /// Guest instructions of the block in order (what a counted block charges at entry).
     pub guest_pcs: Vec<u64>,
     /// Whether the block charges the instruction budget at entry.
@@ -117,6 +122,9 @@ pub struct Env<'a> {
     pub skip_hook_at: Option<u64>,
     /// Instruction limit for this block (MAX_BLOCK_INSNS, or less for a budget tail).
     pub max_insns: usize,
+    /// Check mode: the block's source page is writable without protection, so the block checks its
+    /// source bytes against a snapshot at entry and after every store it makes.
+    pub checked: bool,
     /// Guest selector values (CS included) baked into translated selector reads; any change
     /// flushes the cache.
     pub selectors: [u16; 6],
@@ -159,6 +167,8 @@ pub struct Output {
     pub entry_offset: u32,
     /// End of the guest source bytes the block was translated from (exclusive; 0 = none).
     pub source_end: u64,
+    /// Check mode: the source bytes `[pc, source_end)` as translated.
+    pub snapshot: Vec<u8>,
 }
 
 const R_RCX: u8 = 1 << SPILL_RCX;
@@ -180,6 +190,8 @@ struct Em<'a> {
     entry: Option<CodeLabel>,
     /// End of the guest bytes decoded for this block (exclusive).
     source_end: u64,
+    /// Check-mode source checks: (stub label, resume label, check from, resume pc on failure).
+    checks: Vec<(CodeLabel, CodeLabel, u64, u64)>,
 }
 
 impl<'a> Em<'a> {
@@ -195,6 +207,7 @@ impl<'a> Em<'a> {
             consts: Vec::new(),
             entry: None,
             source_end: 0,
+            checks: Vec::new(),
         }
     }
 
@@ -549,6 +562,107 @@ impl<'a> Em<'a> {
         self.link(pc, next, None);
     }
 
+    /// Compare the guest bytes at `from` with `expect` (flags-free; RAX/RCX spilled and restored on
+    /// the success path); jump to `fail` (RAX/RCX still spilled) on a difference. 8-byte chunks in
+    /// x64, 4-byte in x86, exact-width tails: nothing past the block's source is read.
+    fn emit_source_check(&mut self, pc: u64, from: u64, expect: &[u8], fail: CodeLabel) {
+        let (sa, sc) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX));
+        let x64 = self.x64();
+        let mut off = 0usize;
+        let mut chunks = Vec::new();
+        while off < expect.len() {
+            let left = expect.len() - off;
+            let w = if x64 && left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
+            let mut v = [0u8; 8];
+            v[..w].copy_from_slice(&expect[off..off + w]);
+            chunks.push((from + off as u64, w, u64::from_le_bytes(v)));
+            off += w;
+        }
+        self.op(pc, 1 << SPILL_RAX | 1 << SPILL_RCX, |a| {
+            if x64 {
+                a.mov(sa, rax).unwrap();
+                a.mov(sc, rcx).unwrap();
+            } else {
+                a.mov(sa, eax).unwrap();
+                a.mov(sc, ecx).unwrap();
+            }
+            for (addr, w, v) in chunks {
+                let mut ok = a.create_label();
+                if x64 {
+                    // rcx = the guest bytes (zero-extended for narrow chunks).
+                    let low = addr < 0x8000_0000;
+                    if !low {
+                        a.mov(rcx, addr).unwrap();
+                    }
+                    let m = |sz: u8| -> AsmMemoryOperand {
+                        match (sz, low) {
+                            (8, true) => qword_ptr(addr),
+                            (4, true) => dword_ptr(addr),
+                            (2, true) => word_ptr(addr),
+                            (_, true) => byte_ptr(addr),
+                            (8, false) => qword_ptr(rcx),
+                            (4, false) => dword_ptr(rcx),
+                            (2, false) => word_ptr(rcx),
+                            (_, false) => byte_ptr(rcx),
+                        }
+                    };
+                    match w {
+                        8 => {
+                            a.mov(rcx, m(8)).unwrap();
+                            a.mov(rax, v.wrapping_neg()).unwrap();
+                            a.lea(rcx, qword_ptr(rcx + rax)).unwrap();
+                        }
+                        4 => {
+                            a.mov(ecx, m(4)).unwrap();
+                            a.lea(ecx, ptr(rcx - (v as u32) as i32)).unwrap();
+                        }
+                        2 => {
+                            a.movzx(ecx, m(2)).unwrap();
+                            a.lea(ecx, ptr(rcx - v as i32)).unwrap();
+                        }
+                        _ => {
+                            a.movzx(ecx, m(1)).unwrap();
+                            a.lea(ecx, ptr(rcx - v as i32)).unwrap();
+                        }
+                    }
+                    a.jrcxz(ok).unwrap();
+                } else {
+                    let a32 = addr as u32;
+                    match w {
+                        4 => a.mov(ecx, dword_ptr(a32)).unwrap(),
+                        2 => a.movzx(ecx, word_ptr(a32)).unwrap(),
+                        _ => a.movzx(ecx, byte_ptr(a32)).unwrap(),
+                    }
+                    a.lea(ecx, ptr(ecx - (v as u32) as i32)).unwrap();
+                    a.jecxz(ok).unwrap();
+                }
+                a.jmp(fail).unwrap();
+                a.set_label(&mut ok).unwrap();
+                a.zero_bytes().unwrap();
+            }
+            if x64 {
+                a.mov(rax, sa).unwrap();
+                a.mov(rcx, sc).unwrap();
+            } else {
+                a.mov(eax, sa).unwrap();
+                a.mov(ecx, sc).unwrap();
+            }
+        });
+    }
+
+    /// Check mode: jump to a stub (emitted in `finish`, once the block's extent is known) that
+    /// compares the guest bytes `[from, source_end)` with the snapshot, and continue here.
+    fn check_point(&mut self, pc: u64, from: u64) {
+        let stub = self.a.create_label();
+        let mut resume = self.a.create_label();
+        self.op(pc, 0, |a| {
+            a.jmp(stub).unwrap();
+            a.set_label(&mut resume).unwrap();
+            a.zero_bytes().unwrap();
+        });
+        self.checks.push((stub, resume, from, from));
+    }
+
     /// Like `op`, but a fault also restores GPR `seg` from SPILL_SEG.
     fn op_seg(&mut self, pc: u64, seg: u8, f: impl FnOnce(&mut CodeAssembler)) {
         let before = self.metas.len();
@@ -803,6 +917,13 @@ fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
     }
 }
 
+/// Whether the instruction writes memory (explicitly or implicitly: push, call, REP stores, ...).
+fn writes_memory(ins: &Instruction) -> bool {
+    use iced_x86::OpAccess::*;
+    let mut factory = InstructionInfoFactory::new();
+    factory.info(ins).used_memory().iter().any(|m| matches!(m.access(), Write | CondWrite | ReadWrite | ReadCondWrite))
+}
+
 /// Instructions that store the x87 last-instruction pointer (FIP).
 pub fn is_fpu_env_save(ins: &Instruction) -> bool {
     use Mnemonic::*;
@@ -828,6 +949,9 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     if policy.hooked(pc) && env.skip_hook_at != Some(pc) {
         em.exit_site(pc, Exit::Hook { pc }, pc);
         return finish(em, host_ip, pc, Vec::new(), false);
+    }
+    if env.checked {
+        em.check_point(pc, pc);
     }
     if policy.counted {
         em.entry_check(pc);
@@ -998,6 +1122,10 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                 } else {
                     em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
                 }
+                // Check mode: a store may have changed the rest of this block's source.
+                if env.checked && writes_memory(&ins) {
+                    em.check_point(ip, next);
+                }
                 ip = next;
                 if next >= page_end {
                     fallthrough = Some(next); // don't run past the page we validated
@@ -1093,6 +1221,35 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
 fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted: bool) -> Result<Output, Exit> {
     let (mode, ctx, exit_stub) = (em.mode, em.env.ctx, em.env.exit_stub);
 
+    // Check-mode source checks, now that the block's source extent is known.
+    let snapshot = if em.env.checked && em.source_end > block_pc {
+        // SAFETY: exactly the guest bytes this block was decoded from.
+        unsafe { core::slice::from_raw_parts(block_pc as *const u8, (em.source_end - block_pc) as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    for (mut stub, resume, from, fail_pc) in core::mem::take(&mut em.checks) {
+        em.a.set_label(&mut stub).unwrap();
+        let fail = em.a.create_label();
+        let (lo, hi) = (block_pc, em.source_end);
+        em.emit_source_check(fail_pc, from, &snapshot[(from.min(hi) - lo) as usize..], fail);
+        em.op(fail_pc, 0, |a| a.jmp(resume).unwrap());
+        let mut fail = fail;
+        em.a.set_label(&mut fail).unwrap();
+        let (sa, sc) = (em.slot(SPILL_RAX), em.slot(SPILL_RCX));
+        let x64 = em.x64();
+        em.op(fail_pc, 0, |a| {
+            if x64 {
+                a.mov(rax, sa).unwrap();
+                a.mov(rcx, sc).unwrap();
+            } else {
+                a.mov(eax, sa).unwrap();
+                a.mov(ecx, sc).unwrap();
+            }
+        });
+        em.site(fail_pc, SiteKind::CheckFail { pc: fail_pc, lo, hi });
+    }
+
     // Stubs for link sites: the initial target of each patchable link jump.
     let mut links = core::mem::take(&mut em.links);
     for (_, stub, _, id) in links.iter_mut() {
@@ -1145,7 +1302,7 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
     let entry_offset = em.entry.map_or(0, |l| (res.label_ip(&l).unwrap() - host_ip) as u32);
-    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end })
+    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end, snapshot })
 }
 
 /// The IBL miss stub for `mode` (target in RCX, RAX/RCX spilled): what empty table entries point to.

@@ -65,8 +65,10 @@ doc is updated with the results.
 - [~] SMC: writable code pages are host-write-protected; a guest store faults, invalidates (whole-cache
       flush at first), single-steps the store from an untracked translation, and re-arms on the next
       translation (M5). Now per page: code changes queue ranges to every vCPU, which drop only the
-      blocks on those pages (lookup/IBL entries removed, incoming links restored). Open: thrash/check
-      mode for pages written constantly, reclaiming dead blocks before a full flush.
+      blocks on those pages (lookup/IBL entries removed, incoming links restored). Check mode for pages
+      written constantly (single-vCPU: entry + post-store source checks, fault-exit recheck; a second
+      vCPU forces fault mode). Open: multi-vCPU check mode, quiet-period exit, reclaiming dead blocks
+      before a full flush.
 - [x] Hooks: exec address/range, global per-instruction, removal at the hook exit; exact budget; async stop (M4).
 - [x] ~~C ABI + C++ header~~: out of scope for umi (momo). A draft lived in commit 95249fb and was removed;
       bindings belong to sogen's umi backend.

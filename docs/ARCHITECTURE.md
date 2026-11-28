@@ -189,10 +189,28 @@ recovery metadata (§10).
   maps, code pages, reservations), so concurrent unmap/protect/tracking can't pull memory from under
   a copy. Emulated accesses may straddle adjacent mappings (checked piece by piece, all-or-nothing).
 
+**Check mode** (single-vCPU engines only). A page that takes `CHECK_MODE_THRESHOLD` SMC faults
+stays writable instead of being re-protected, so JIT-style code that keeps patching it no longer faults.
+Blocks translated from such a page (or reaching into one) carry a byte snapshot of their source:
+- **At entry** they compare it (flags-free: `mov rcx,[src]`, `mov rax,-imm`, `lea rcx,[rcx+rax]`,
+  `jrcxz`, RAX/RCX spilled; exact-width tails, nothing past the source is read). On a mismatch the
+  block's bytes are invalidated and execution resumes at the block start.
+- **After every store** (explicit or implicit: push, call, REP, ...) they compare the rest of their
+  source, and on a mismatch resume at the next instruction after dropping the block, so a block never
+  runs instructions it has just rewritten.
+- **On a fault exit** from a checked block (a store that faulted after partially retiring, e.g. a
+  REP), the source is compared again before the fault is delivered.
+
+The per-store check only sees this vCPU's stores, which is why check mode is single-vCPU: registering
+a second vCPU (serialized with entering check mode under one lock) first moves every check page back to
+fault mode and invalidates its translations, before the new vCPU can run. protect/unmap also drop a
+page's check state. `Engine::write` stays synchronously coherent (it invalidates as before).
+
 **Still open:**
-- Pages written constantly while executing (JITs mixing code and data) pay a fault and a retranslation
-  per store. A **check mode** would keep such pages writable and validate source bytes at block entry,
-  plus a post-store overlap check inside the block.
+- Check mode with several vCPUs: every store that may reach a check page would need a post-retirement
+  dirty exit plus peer quiescence, not just stores from checked blocks.
+- Leaving check mode after a quiet period (today a page stays in check mode until a second vCPU,
+  protect or unmap).
 - Dead blocks are reclaimed only by a full flush.
 - **Writes the engine cannot observe** (host aliases, other mappings, embedder pointers): the writer
   must call `Engine::write`, or otherwise get the range invalidated, before the code runs again.

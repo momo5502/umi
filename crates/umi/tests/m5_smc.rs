@@ -155,5 +155,7 @@ fn invalidation_is_per_page() {
     assert_eq!(s.cache_flushes, 0, "{s:?}");
     // f is retranslated once per rewrite (plus the single-stepped store); the loop's blocks aren't.
     assert!(s.blocks_translated < 200 * 3 + 10, "{s:?}");
-    assert!(s.smc_invalidations >= 200);
+    // Every rewrite is caught: by an SMC fault, or once the page is in check mode, by a check.
+    // (The last rewrite follows the last call, so nothing needs to catch it.)
+    assert!(s.smc_invalidations + s.check_failures >= 199, "{s:?}");
 }

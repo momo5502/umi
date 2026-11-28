@@ -45,6 +45,9 @@ impl From<MemError> for Error {
 
 const PAGE: u64 = 0x1000;
 
+/// SMC faults on one page before it goes to check mode (single-vCPU engines only).
+const CHECK_MODE_THRESHOLD: u32 = 4;
+
 const TF: u64 = 0x100;
 /// RFLAGS bits a CPL3 popf/iret may change (IF and IOPL are not, at IOPL 0): CF PF AF ZF SF TF DF OF
 /// NT AC ID.
@@ -77,6 +80,16 @@ pub struct Engine {
     /// Serializes invalidations, so two vCPUs never suspend each other while each holds the other's
     /// locks. Held across the whole operation; a waiting vCPU holds no lock an invalidator needs.
     invalidation: Mutex<()>,
+    /// Check mode (single-vCPU only): writable code pages that take SMC faults too often stay
+    /// writable; their blocks check their own source bytes instead (ARCHITECTURE §8).
+    check_pages: Mutex<HashSet<u64>>,
+    /// SMC faults per page, to decide when a page goes to check mode.
+    smc_hits: Mutex<HashMap<u64, u32>>,
+    /// Serializes vCPU registration against entering check mode, so check mode never coexists with
+    /// a second vCPU.
+    registration: Mutex<()>,
+    /// Pages moved back from check mode to fault mode.
+    pub(crate) check_pages_left: AtomicU64,
     /// Treat host-executable memory outside guest mappings as executable guest code.
     host_code: std::sync::atomic::AtomicBool,
     caps: crate::host::HostCaps,
@@ -94,7 +107,12 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), host_code: Default::default(), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), check_pages: Mutex::new(HashSet::new()), smc_hits: Mutex::new(HashMap::new()), registration: Mutex::new(()), check_pages_left: AtomicU64::new(0), host_code: Default::default(), caps }))
+    }
+
+    /// Pages moved from check mode back to fault mode (second vCPU, protect/unmap).
+    pub fn check_pages_left(&self) -> u64 {
+        self.check_pages_left.load(Ordering::Relaxed)
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
@@ -126,6 +144,7 @@ impl Engine {
         let mut maps = self.maps.write().unwrap();
         let m = maps.get_mut(&addr).ok_or(Error::NotMapped)?;
         self.forget_code_pages(addr, m.size);
+        self.forget_check_pages(addr, m.size);
         self.space.lock().unwrap().protect(addr, m.size, prot)?;
         m.prot = prot;
         let size = m.size;
@@ -138,6 +157,7 @@ impl Engine {
         let mut maps = self.maps.write().unwrap();
         let m = maps.remove(&addr).ok_or(Error::NotMapped)?;
         self.forget_code_pages(addr, m.size);
+        self.forget_check_pages(addr, m.size);
         self.space.lock().unwrap().unmap(addr, m.size);
         drop(maps);
         self.invalidate(Some((addr, addr + m.size)), None);
@@ -159,6 +179,14 @@ impl Engine {
         let end = addr.saturating_add(size);
         let mut pages = self.code_pages.lock().unwrap();
         forget_pages(&mut pages, addr, end);
+    }
+
+    fn forget_check_pages(&self, addr: u64, size: u64) {
+        let end = addr.saturating_add(size);
+        let mut pages = self.check_pages.lock().unwrap();
+        let before = pages.len();
+        forget_pages(&mut pages, addr, end);
+        self.check_pages_left.fetch_add((before - pages.len()) as u64, Ordering::Relaxed);
     }
 
     /// The mappings covering `[addr, addr+len)` as contiguous pieces (`addr`, `len`, mapping), or
@@ -193,7 +221,7 @@ impl Engine {
                 .range(..=p)
                 .next_back()
                 .is_some_and(|(&s, m)| p + PAGE <= s + m.size && m.prot.contains(Prot::W) && m.prot.contains(Prot::X));
-            if writable_code && !pages.contains(&p) && self.space.lock().unwrap().protect(p, PAGE, Prot::R).is_ok() {
+            if writable_code && !pages.contains(&p) && !self.is_check_page(p) && self.space.lock().unwrap().protect(p, PAGE, Prot::R).is_ok() {
                 pages.insert(p);
             }
             p += PAGE;
@@ -213,6 +241,43 @@ impl Engine {
             let _ = self.space.lock().unwrap().protect(page, PAGE, m.prot);
         }
         true
+    }
+
+    pub(crate) fn is_check_page(&self, page: u64) -> bool {
+        self.check_pages.lock().unwrap().contains(&(page & !(PAGE - 1)))
+    }
+
+    fn live_vcpus(&self) -> usize {
+        self.vcpus.lock().unwrap().iter().filter(|w| w.strong_count() > 0).count()
+    }
+
+    /// An SMC fault on `page`: count it, and move the page to check mode once it is hot, if this is
+    /// the engine's only vCPU. Returns whether the page entered check mode.
+    pub(crate) fn note_smc(&self, page: u64) -> bool {
+        let _reg = self.registration.lock().unwrap();
+        let hits = {
+            let mut h = self.smc_hits.lock().unwrap();
+            let n = h.entry(page).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if hits < CHECK_MODE_THRESHOLD || self.live_vcpus() != 1 {
+            return false;
+        }
+        self.smc_hits.lock().unwrap().remove(&page);
+        self.check_pages.lock().unwrap().insert(page)
+    }
+
+    /// Move every check page back to fault mode and invalidate (and quiesce) their translations.
+    /// Called with `registration` held, before a second vCPU can run.
+    fn leave_check_mode(&self) {
+        let pages: Vec<u64> = self.check_pages.lock().unwrap().drain().collect();
+        for page in pages {
+            self.check_pages_left.fetch_add(1, Ordering::Relaxed);
+            // The page is still writable; the next translation from it re-protects it, and the
+            // invalidation kills the checked blocks first.
+            self.invalidate(Some((page, page + PAGE)), None);
+        }
     }
 
     /// Whether `[addr, addr+len)` lies in one executable guest mapping.
@@ -548,6 +613,11 @@ pub struct Stats {
     pub smc_invalidations: u64,
     /// Blocks dropped because their guest code changed (per-page invalidation).
     pub blocks_invalidated: u64,
+    /// Pages this vCPU moved into check mode, blocks translated with source checks, and check
+    /// failures (entry or post-store).
+    pub check_pages_entered: u64,
+    pub checked_blocks_translated: u64,
+    pub check_failures: u64,
 }
 
 impl Vcpu {
@@ -593,6 +663,11 @@ impl Vcpu {
             near: Mutex::new(Vec::new()),
         });
         {
+            let _reg = engine.registration.lock().unwrap();
+            // Check mode is single-vCPU only: back to fault mode before this vCPU can run.
+            if engine.live_vcpus() >= 1 {
+                engine.leave_check_mode();
+            }
             let mut list = engine.vcpus.lock().unwrap();
             list.retain(|w| w.strong_count() > 0); // forget dropped vCPUs
             list.push(Arc::downgrade(&shared));
@@ -857,6 +932,12 @@ impl Vcpu {
     fn translate_block(&mut self, pc: u64, mode: Mode, temp: Option<Temp>) -> Result<u64, Exit> {
         let mut retried = false;
         let ci = self.cache_for(pc, mode);
+        // A block from a check page (or reaching into one) checks its own source.
+        let page = pc & !(PAGE - 1);
+        let checked = self.engine.is_check_page(page) || self.engine.is_check_page(page + PAGE);
+        if checked {
+            self.stats.checked_blocks_translated += 1;
+        }
         // Write-protect the code's pages *before* reading them: a concurrent store by another
         // vCPU then faults (and invalidates us) instead of slipping in between decode and protect.
         // A block stays within its page plus at most one instruction into the next.
@@ -878,6 +959,7 @@ impl Vcpu {
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
                 max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
                 selectors: self.translated_selectors,
+                checked,
             };
             let host_ip = (self.caches[ci].next + 15) & !15;
             let out = translate::translate(&env, pc, mode, host_ip)?;
@@ -918,6 +1000,7 @@ impl Vcpu {
                 counted: out.counted,
                 dead: false,
                 source_end: out.source_end,
+                snapshot: out.snapshot,
             });
             self.by_host.insert(host, id);
             {
@@ -966,6 +1049,17 @@ impl Vcpu {
                 }
                 page += PAGE;
             }
+        }
+    }
+
+    /// Drop this vCPU's blocks with code in `[lo, hi)` (check mode: no peers exist).
+    fn invalidate_local(&mut self, lo: u64, hi: u64) {
+        let mut page = lo & !(PAGE - 1);
+        while page < hi.max(lo + 1) {
+            for id in self.page_blocks.remove(&page).unwrap_or_default() {
+                self.kill_block(id);
+            }
+            page += PAGE;
         }
     }
 
@@ -1275,6 +1369,16 @@ impl Vcpu {
                         self.refill();
                         if (left as usize) < need {
                             temp = Some(Temp { skip_hook: false, max_insns: left as usize, no_track: false });
+                        }
+                    }
+                    SiteKind::CheckFail { pc, lo, hi } => {
+                        // The block's source changed under it: drop the blocks on those bytes and
+                        // continue at `pc` (nothing after the check point has run).
+                        self.stats.check_failures += 1;
+                        self.invalidate_local(lo, hi);
+                        self.state_mut().rip = pc;
+                        if tf {
+                            return step(self);
                         }
                     }
                     SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
@@ -1592,6 +1696,9 @@ impl Vcpu {
                 // published the change. `run_inner` invalidates once the retried store is done.
                 let page = addr & !(PAGE - 1);
                 self.deferred_smc.push((page, page + PAGE));
+                if self.engine.note_smc(page) {
+                    self.stats.check_pages_entered += 1;
+                }
                 self.state_mut().rip = meta.guest_pc;
                 self.smc_retries = 0;
                 return Err(());
@@ -1605,6 +1712,18 @@ impl Vcpu {
             }
         }
         self.smc_retries = 0;
+        // A store from a checked block may have changed source bytes and then faulted (e.g. a
+        // partial REP): its post-store check never ran, so compare in place before returning.
+        if let Some(b) = self.block_at_host(host_pc) {
+            if !b.snapshot.is_empty() {
+                let (lo, hi) = (b.guest_pc, b.source_end);
+                let mut now = vec![0u8; b.snapshot.len()];
+                let stale = self.engine.read(lo, &mut now).is_err() || now != b.snapshot;
+                if stale {
+                    self.invalidate_local(lo, hi);
+                }
+            }
+        }
         Ok(self.deliver(Exit::Fault { pc: meta.guest_pc, fault }))
     }
 }
