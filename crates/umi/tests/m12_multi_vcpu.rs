@@ -95,3 +95,42 @@ fn independent_vcpus_run_concurrently() {
         assert_eq!(t.join().unwrap(), (i as u64 + 1) * 10_000_000);
     }
 }
+
+#[test]
+fn vcpus_invalidating_each_other_concurrently_dont_deadlock() {
+    // Two vCPUs on two threads each store into a shared RWX code page in a loop: every store is an
+    // SMC event that invalidates the other vCPU while it runs.
+    let base = 0x0AA0_0000u64;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1_0000, Prot::RWX).unwrap();
+    engine.map(base + 0x1_0000, 0x2_0000, Prot::RW).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut top = a.create_label();
+    let mut cell = a.create_label();
+    a.set_label(&mut top).unwrap();
+    a.add(dword_ptr(cell), 1).unwrap(); // store into the code page
+    a.dec(ecx).unwrap();
+    a.jnz(top).unwrap();
+    a.syscall().unwrap();
+    a.set_label(&mut cell).unwrap();
+    a.dd(&[0]).unwrap();
+    engine.write(base, &a.assemble(base).unwrap()).unwrap();
+    let threads: Vec<_> = (0..2u64)
+        .map(|i| {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let mut cpu = Vcpu::new(&engine).unwrap();
+                cpu.state_mut().rip = base;
+                cpu.state_mut().gpr[reg::RSP] = base + 0x1_0000 + (i + 1) * 0x1_0000 - 0x100;
+                cpu.state_mut().gpr[reg::RCX] = 300;
+                let e = cpu.run();
+                matches!(e, Exit::Syscall { .. })
+            })
+        })
+        .collect();
+    for t in threads {
+        assert!(t.join().unwrap());
+    }
+    let mut v = [0u8; 4];
+    engine.read(base + 0x10, &mut v).ok();
+}

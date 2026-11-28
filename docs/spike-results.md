@@ -207,3 +207,13 @@ A standalone Rust child process executed generated native x64 code under a Windo
 | Following instruction | 0 |
 
 The copied bytes matched the source. The later POPF that cleared TF still produced one final single-step exception. Windows cleared TF in every delivered `CONTEXT`, so the VEH explicitly rearmed it until that clearing POPF; the first two partial-REP contexts also had RF set. This is native architectural evidence, not a benchmark or an independent rerun of Umi's REP tests.
+
+## x87 state and vCPU lifetime regressions
+
+Independent checks found and verified fixes for these boundaries:
+
+- **FIP across a cache flush.** At `9b0dc0b`, `FLD1; syscall; flush(); FXSAVE64` reported the guest PC of newly reused cache code instead of FLD1. The exact regression passed after the fix at `c24a208`. The permanent flush case lives in `m11_fpu_ip.rs`.
+- **14-byte x87 environment.** At `c24a208`, operand-size-16 FNSTENV reported cache-derived FIP16 8277 instead of guest IP 6. `review_fpu_ip.rs` passed at `edfbb16`, checking the guest IP and preservation of bytes immediately after the 14-byte save.
+- **vCPU teardown versus code invalidation.** A child process using only safe Rust APIs, with no guest execution, crashed with `0xC0000005` at `c24a208`: one thread created/dropped vCPUs while another wrote executable guest memory. At `edfbb16`, the permanent `review_lifetime.rs` adaptation passed 1000 create/drop cycles with concurrent writes, checking live register markers and the final stored value.
+
+These are targeted regression checks, not proof of race freedom for every concurrent execution pattern.

@@ -72,6 +72,9 @@ pub struct Engine {
     space: Mutex<Space>,
     /// Every vCPU of this engine, for cross-vCPU invalidation.
     vcpus: Mutex<Vec<std::sync::Weak<VcpuShared>>>,
+    /// Serializes invalidations, so two vCPUs never suspend each other while each holds the other's
+    /// locks. Held across the whole operation; a waiting vCPU holds no lock an invalidator needs.
+    invalidation: Mutex<()>,
     /// Treat host-executable memory outside guest mappings as executable guest code.
     host_code: std::sync::atomic::AtomicBool,
     caps: crate::host::HostCaps,
@@ -89,7 +92,7 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), host_code: Default::default(), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), invalidation: Mutex::new(()), host_code: Default::default(), caps }))
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
@@ -227,6 +230,8 @@ impl Engine {
     /// patch against its instruction fetches. A vCPU's own cache memory is only ever freed by
     /// itself, so code it is still running stays valid.
     pub(crate) fn invalidate_vcpus(&self, except: Option<*const VcpuShared>) {
+        let _serial = self.invalidation.lock().unwrap();
+        // Allocate before suspending anyone: a suspended thread may hold the heap lock.
         let list: Vec<_> = self.vcpus.lock().unwrap().iter().filter_map(|w| w.upgrade()).collect();
         for v in list {
             if Some(Arc::as_ptr(&v)) == except {
@@ -256,6 +261,10 @@ impl Engine {
             self.invalidate_vcpus(vcpu);
         }
         Ok(())
+    }
+
+    pub(crate) fn guest_writable(&self, addr: u64) -> bool {
+        self.covering(addr, 1).is_some_and(|(_, m)| m.prot.contains(Prot::W))
     }
 
     /// Load from guest memory as the guest would: requires read permission.
@@ -316,6 +325,8 @@ pub struct Vcpu {
     hooks: BTreeMap<u64, (u64, u64)>,
     next_hook: u64,
     stoppable: bool,
+    /// Consecutive retries of a store whose code protection another vCPU removed.
+    smc_retries: u32,
     /// Selector values the current translations were made with.
     translated_selectors: [u16; 6],
     pub stats: Stats,
@@ -496,6 +507,7 @@ impl Vcpu {
             hooks: BTreeMap::new(),
             next_hook: 1,
             stoppable: false,
+            smc_retries: 0,
             translated_selectors: [0; 6],
             stats: Stats::default(),
         };
@@ -724,6 +736,12 @@ impl Vcpu {
     fn translate_block(&mut self, pc: u64, mode: Mode, temp: Option<Temp>) -> Result<u64, Exit> {
         let mut retried = false;
         let ci = self.cache_for(pc, mode);
+        // Write-protect the code's pages *before* reading them: a concurrent store by another
+        // vCPU then faults (and invalidates us) instead of slipping in between decode and protect.
+        // A block stays within its page plus at most one instruction into the next.
+        if !temp.is_some_and(|t| t.no_track) {
+            self.engine.track_code(pc, (pc & !(PAGE - 1)) + PAGE + 16);
+        }
         loop {
             let engine = self.engine.clone();
             let exec = move |a: u64, l: u64| engine.is_executable(a, l);
@@ -779,12 +797,6 @@ impl Vcpu {
                 counted: out.counted,
             });
             self.by_host.insert(host, id);
-            if !temp.is_some_and(|t| t.no_track) {
-                let b = &self.blocks[id];
-                if let (Some(&first), Some(&last)) = (b.guest_pcs.first(), b.guest_pcs.last()) {
-                    self.engine.track_code(first, last + 16);
-                }
-            }
             if temp.is_none() {
                 self.by_guest.insert((pc, mode), id);
                 // IBL entry for the low 16 bits of the guest pc: the block's checking prologue.
@@ -1329,9 +1341,18 @@ impl Vcpu {
             if self.engine.smc_fault(addr) {
                 self.engine.invalidate_vcpus(Some(Arc::as_ptr(&self.shared)));
                 self.state_mut().rip = meta.guest_pc;
+                self.smc_retries = 0;
+                return Err(());
+            }
+            // Another vCPU may have dropped the code protection between our fault and now: a
+            // plain access violation on guest-writable memory is retried (boundedly).
+            if code == 0xC000_0005 && self.engine.guest_writable(addr) && self.smc_retries < 64 {
+                self.smc_retries += 1;
+                self.state_mut().rip = meta.guest_pc;
                 return Err(());
             }
         }
+        self.smc_retries = 0;
         Ok(self.deliver(Exit::Fault { pc: meta.guest_pc, fault }))
     }
 }

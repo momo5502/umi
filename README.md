@@ -6,9 +6,9 @@ The design combines a DynamoRIO-style execution model with an embeddable Rust CP
 
 ## Status
 
-The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, virtual TF single-stepping, exact budgets, async stop and single-vCPU self-modifying code are implemented.
+The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, virtual TF single-stepping, x87 saved-instruction-pointer fixups, exact budgets, async stop and self-modifying code are implemented.
 
-Descriptor-table queries, segment-base instructions, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. Instruction-pointer transparency for x87 state saves still has an open cache-flush bug. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
+Descriptor-table queries, segment-base instructions, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
 
 Windows x64 is the first host target. Linux and FreeBSD are planned. Umi is a pure Rust library using iced-x86. Future C/C++ bindings belong in sogen's integration layer, not this repository.
 
@@ -87,7 +87,7 @@ Setting TF in `rflags` requests `Exit::SingleStep { pc, next }` after completed 
 - **Not a sandbox.** Guest and host share an address space. Guest code can corrupt mapped host memory; syscall interception is not isolation.
 - **Identity memory.** Guest addresses are host addresses. Mappings are page-granular, but guest mappings cannot share a 64 KiB Windows reservation granule with host memory. Occupied host mappings cannot be replaced; fixed guest mappings may fail.
 - **Native stack contract on Windows.** The guest needs a usable stack. A fault with an invalid guest stack pointer can terminate the entire host process before Umi receives the exception. Guest code must not rely on live data below its stack pointer.
-- **SMC coherence is single-vCPU.** Code invalidation does not yet interrupt another vCPU already running linked stale code; concurrent vCPU execution is not a supported coherence model.
+- **Shared-engine coherence.** Code changes invalidate peer vCPU translations. Concurrent code mutation is experimental and remains under adversarial review.
 - **Host-supported ISA.** Umi does not aim to emulate CPU extensions absent from the host. Instrumentation and exact stepping add overhead; they are not the fast execution path.
 
 ## Design
