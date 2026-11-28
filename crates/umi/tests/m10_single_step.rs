@@ -109,3 +109,65 @@ fn x86_iret_with_tf_and_popfd_without() {
     assert_eq!(cpu.state().gpr[reg::RAX] as u32, 2);
     assert_eq!(cpu.state().rflags & TF, 0);
 }
+
+#[test]
+fn rep_string_instructions_step_per_iteration() {
+    let base = 0x0B70_0000;
+    let (e, mut cpu) = guest(base, 64, |a| {
+        a.rep().movsb().unwrap();
+        a.mov(rax, 1u64).unwrap();
+        a.repe().cmpsb().unwrap();
+        a.syscall().unwrap();
+    });
+    let (src, dst) = (base + 0x1_0000, base + 0x1_0100);
+    e.write(src, b"abcdef").unwrap();
+    {
+        let s = cpu.state_mut();
+        s.gpr[reg::RSI] = src;
+        s.gpr[reg::RDI] = dst;
+        s.gpr[reg::RCX] = 4;
+        s.rflags |= TF;
+    }
+    let mut at_rep = 0;
+    loop {
+        match cpu.run() {
+            Exit::SingleStep { pc, next } if pc == base => {
+                if next == base {
+                    at_rep += 1; // more iterations
+                } else {
+                    break;
+                }
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(at_rep, 3, "4 iterations: 3 steps stay on the instruction, the 4th moves on");
+    let mut b = [0u8; 4];
+    e.read(dst, &mut b).unwrap();
+    assert_eq!(&b, b"abcd");
+    assert_eq!(cpu.state().gpr[reg::RCX], 0);
+    // mov rax, 1 then repe cmpsb comparing "abcdef" with "abcd??": stops at the first mismatch.
+    assert!(matches!(cpu.run(), Exit::SingleStep { .. })); // mov
+    e.write(dst, b"abXd").unwrap();
+    {
+        let s = cpu.state_mut();
+        s.gpr[reg::RSI] = src;
+        s.gpr[reg::RDI] = dst;
+        s.gpr[reg::RCX] = 4;
+    }
+    let mut iters = 0;
+    loop {
+        match cpu.run() {
+            Exit::SingleStep { next, pc } => {
+                iters += 1;
+                if next != pc {
+                    break;
+                }
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(iters, 3, "a, b equal; X != c stops after the 3rd iteration");
+    assert_eq!(cpu.state().gpr[reg::RCX], 1);
+    assert_eq!(cpu.state().rflags & 0x40, 0, "ZF clear from the mismatch");
+}

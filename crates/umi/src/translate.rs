@@ -492,6 +492,53 @@ impl<'a> Em<'a> {
         Ok(())
     }
 
+    /// One iteration of a REP string instruction (single-step mode), flags-free:
+    ///   jcxz done ; <op without REP> ; lea cx, [cx-1] ; (repe/repne: jz/jnz-out to done) ;
+    ///   jcxz done ; -> link to this instruction (more iterations) ; done: -> link to next
+    fn rep_step(&mut self, ins: &Instruction) {
+        let pc = ins.ip();
+        let next = ins.next_ip();
+        let mut one = *ins;
+        one.set_has_rep_prefix(false);
+        one.set_has_repe_prefix(false);
+        one.set_has_repne_prefix(false);
+        // The counter is RCX unless an address-size override makes it ECX (string operands via ESI/EDI).
+        let uses32 = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemoryESEDI | OpKind::MemorySegESI | OpKind::MemorySegEDI));
+        let addr64 = self.mode == Mode::X64 && !uses32;
+        let repe = ins.has_repe_prefix() && matches!(ins.mnemonic(), Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
+        let repne = ins.has_repne_prefix();
+        let mut done = self.a.create_label();
+        self.op(pc, 0, |a| {
+            if addr64 {
+                a.jrcxz(done).unwrap();
+            } else {
+                a.jecxz(done).unwrap();
+            }
+            a.add_instruction(one).unwrap();
+            if addr64 {
+                a.lea(rcx, qword_ptr(rcx - 1)).unwrap();
+            } else {
+                a.lea(ecx, dword_ptr(ecx - 1)).unwrap();
+            }
+            if repe {
+                a.jne(done).unwrap(); // repe stops when ZF = 0
+            } else if repne {
+                a.je(done).unwrap(); // repne stops when ZF = 1
+            }
+            if addr64 {
+                a.jrcxz(done).unwrap();
+            } else {
+                a.jecxz(done).unwrap();
+            }
+        });
+        self.link(pc, pc, None); // iterations remain: step again at the same instruction
+        self.op(pc, 0, |a| {
+            a.set_label(&mut done).unwrap();
+            a.zero_bytes().unwrap();
+        });
+        self.link(pc, next, None);
+    }
+
     /// Like `op`, but a fault also restores GPR `seg` from SPILL_SEG.
     fn op_seg(&mut self, pc: u64, seg: u8, f: impl FnOnce(&mut CodeAssembler)) {
         let before = self.metas.len();
@@ -903,6 +950,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         };
         if let Some((exit, resume)) = special {
             em.exit_site(ip, exit, resume);
+            break;
+        }
+
+        // Single-stepping a REP string instruction: one iteration per step, like the hardware.
+        if policy.single_step && (ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix()) && ins.is_string_instruction() {
+            em.rep_step(&ins);
             break;
         }
 
