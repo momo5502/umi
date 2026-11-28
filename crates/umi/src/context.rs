@@ -11,6 +11,8 @@ pub const SPILL_RCX: usize = 1;
 pub const SPILL_RDX: usize = 2;
 /// Indirect-jump target for `jmp [slot]` after an IBL hit.
 pub const SPILL_JMP: usize = 3;
+/// Scratch register of a segment-override rewrite (which register is recorded in `Meta::seg`).
+pub const SPILL_SEG: usize = 4;
 
 pub const XSAVE_CAPACITY: usize = 4096;
 
@@ -51,6 +53,8 @@ pub struct Xsave(pub [u8; XSAVE_CAPACITY]);
 
 pub const OFF_GPR: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, gpr) as u64;
 pub const OFF_RFLAGS: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, rflags) as u64;
+pub const OFF_FS_BASE: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, fs_base) as u64;
+pub const OFF_GS_BASE: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, gs_base) as u64;
 pub const OFF_HOST_RSP: u64 = offset_of!(Context, host_rsp) as u64;
 pub const OFF_REASON: u64 = offset_of!(Context, reason) as u64;
 pub const OFF_HOST_TARGET: u64 = offset_of!(Context, host_target) as u64;

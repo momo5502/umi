@@ -6,9 +6,9 @@ The design combines a DynamoRIO-style execution model with an embeddable CPU int
 
 ## Status
 
-The initial x64 translator and Rust execution API are implemented (P1 M1): native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. The Windows platform proofs also exercise x86-32/x64 transitions, register preservation and identity-memory reservations.
+The initial x86/x64 translator and Rust execution API are implemented (P1 M1/M2): native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests execute natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution.
 
-Guest x86-32 execution in the reusable engine, segment virtualization, guest-store self-modifying code, hooks and budgets are not implemented yet. Far RIP-relative operands report `Exit::Unsupported`. The spike runner is not a general executable loader.
+Segment virtualization, guest-store self-modifying code, hooks, budgets and virtual single-stepping are not implemented yet. Far RIP-relative operands report `Exit::Unsupported`. The spike runner is not a general executable loader.
 
 Windows x64 is the first host target. Linux and FreeBSD are planned. Rust and iced-x86 provide the implementation foundation; a C ABI and C++ interface are planned.
 
@@ -63,6 +63,8 @@ assert_eq!(cpu.state().gpr[reg::RAX], 42);
 ```
 
 `run()` returns to the embedder; it does not execute a host syscall for the guest. Unsupported instructions return `Exit::Unsupported` before executing that instruction. The current low-address cache limits RIP-relative reach, so this example deliberately uses low guest addresses.
+
+For x86 guest code, select `cpu.set_mode(umi::Mode::X86)` and use 32-bit instruction encodings. Guest x86 code and stacks must be below 4 GiB. `set_code_selectors(x86, x64)` configures which guest selectors designate each mode for emulated far transfers.
 
 ## Execution contract
 

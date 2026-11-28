@@ -12,7 +12,10 @@
 use crate::context::*;
 use crate::state::{Access, Exit, Fault, Mode};
 use iced_x86::code_asm::*;
-use iced_x86::{BlockEncoderOptions, Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, MemoryOperand, MemorySize, Mnemonic, OpKind, Register};
+use iced_x86::{
+    BlockEncoderOptions, Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemoryOperand, MemorySize, Mnemonic,
+    OpKind, Register,
+};
 
 pub const MAX_BLOCK_INSNS: usize = 64;
 const PAGE: u64 = 0x1000;
@@ -26,7 +29,12 @@ pub struct Meta {
     /// Bitmask of spill slots (SPILL_RAX/RCX/RDX) whose registers currently hold scratch values and
     /// must be restored from the context on a fault.
     pub restore: u8,
+    /// GPR index holding the scratch of a segment rewrite (restored from SPILL_SEG on a fault), or
+    /// NO_SEG.
+    pub seg: u8,
 }
+
+pub const NO_SEG: u8 = 0xFF;
 
 #[derive(Clone, Copy, Debug)]
 pub enum SiteKind {
@@ -141,7 +149,7 @@ impl<'a> Em<'a> {
         let before = self.a.instructions().len();
         f(&mut self.a);
         for _ in before..self.a.instructions().len() {
-            self.metas.push(Meta { guest_pc: pc, restore });
+            self.metas.push(Meta { guest_pc: pc, restore, seg: NO_SEG });
         }
     }
 
@@ -302,6 +310,38 @@ impl<'a> Em<'a> {
         };
         let i = match ins.op0_kind() {
             OpKind::Register => Instruction::with2(code, dst, ins.op0_register()).map_err(|_| "indirect branch register")?,
+            OpKind::Memory if matches!(seg_of(ins), Register::FS | Register::GS) => {
+                if !sizes.contains(&ins.memory_size()) {
+                    return Err("indirect branch with an unusual operand size");
+                }
+                // lea dx, [offset] ; mov ax, [ctx.seg_base] ; lea dx, [dx + ax] ; mov dx, [dx]
+                // RAX/RCX/RDX are spilled already and the IBL tail restores them.
+                let m = MemoryOperand::new(
+                    ins.memory_base(),
+                    ins.memory_index(),
+                    ins.memory_index_scale(),
+                    ins.memory_displacement64() as i64,
+                    if ins.memory_base() == Register::None { if self.x64() { 8 } else { 4 } } else { ins.memory_displ_size() },
+                    false,
+                    Register::None,
+                );
+                let lea = Instruction::with2(if self.x64() { Code::Lea_r64_m } else { Code::Lea_r32_m }, dst, m).map_err(|_| "indirect branch lea")?;
+                let segbase = self.word(self.env.ctx + if seg_of(ins) == Register::FS { OFF_FS_BASE } else { OFF_GS_BASE });
+                let x64 = self.x64();
+                self.op(pc, 0, |a| a.add_instruction(lea).unwrap());
+                self.op(pc, R_ALL, |a| {
+                    if x64 {
+                        a.mov(rax, segbase).unwrap();
+                        a.lea(rdx, qword_ptr(rdx + rax)).unwrap();
+                        a.mov(rdx, qword_ptr(rdx)).unwrap();
+                    } else {
+                        a.mov(eax, segbase).unwrap();
+                        a.lea(edx, dword_ptr(edx + eax)).unwrap();
+                        a.mov(edx, dword_ptr(edx)).unwrap();
+                    }
+                });
+                return Ok(());
+            }
             OpKind::Memory => {
                 if !sizes.contains(&ins.memory_size()) {
                     return Err("indirect branch with an unusual operand size");
@@ -330,6 +370,83 @@ impl<'a> Em<'a> {
         Ok(())
     }
 
+    /// Like `op`, but a fault also restores GPR `seg` from SPILL_SEG.
+    fn op_seg(&mut self, pc: u64, seg: u8, f: impl FnOnce(&mut CodeAssembler)) {
+        let before = self.metas.len();
+        self.op(pc, 0, f);
+        for m in &mut self.metas[before..] {
+            m.seg = seg;
+        }
+    }
+
+    /// Rewrite an instruction whose explicit memory operand uses FS or GS: the guest segment base
+    /// comes from the context, and the host's own FS/GS are never used (ARCHITECTURE §6).
+    ///   mov [SPILL_SEG], S ; mov S, [ctx.fs/gs_base] ; (lea S, [S + base]) ;
+    ///   <ins with [S + index*scale + disp], no segment prefix> ; mov S, [SPILL_SEG]
+    /// S is a GPR the instruction doesn't use. All of it is flags-free.
+    fn seg_rewrite(&mut self, ins: &Instruction) -> Result<(), &'static str> {
+        let pc = ins.ip();
+        let base = ins.memory_base();
+        if base == Register::RIP || base == Register::EIP {
+            return Err("fs:/gs: with a RIP-relative operand");
+        }
+        let addr_size = if base != Register::None {
+            base.size()
+        } else if ins.memory_index() != Register::None {
+            ins.memory_index().size()
+        } else {
+            self.mode.bitness() as usize / 8
+        };
+        if addr_size * 8 != self.mode.bitness() as usize {
+            return Err("fs:/gs: with an address-size override");
+        }
+        let seg_off = if seg_of(ins) == Register::FS { OFF_FS_BASE } else { OFF_GS_BASE };
+        let s = scratch_for(ins, self.mode).ok_or("no free scratch register")?;
+        let base_idx = (base != Register::None).then(|| base.full_register().number());
+        let (spill, segbase) = (self.slot(SPILL_SEG), self.word(self.env.ctx + seg_off));
+        let x64 = self.x64();
+        let mut m = *ins;
+        // The moffs forms (mov al/ax/eax/rax <-> [abs]) can't take a base: use the ModRM forms,
+        // which have the same operand order.
+        let modrm = match m.code() {
+            Code::Mov_AL_moffs8 => Some(Code::Mov_r8_rm8),
+            Code::Mov_AX_moffs16 => Some(Code::Mov_r16_rm16),
+            Code::Mov_EAX_moffs32 => Some(Code::Mov_r32_rm32),
+            Code::Mov_RAX_moffs64 => Some(Code::Mov_r64_rm64),
+            Code::Mov_moffs8_AL => Some(Code::Mov_rm8_r8),
+            Code::Mov_moffs16_AX => Some(Code::Mov_rm16_r16),
+            Code::Mov_moffs32_EAX => Some(Code::Mov_rm32_r32),
+            Code::Mov_moffs64_RAX => Some(Code::Mov_rm64_r64),
+            _ => None,
+        };
+        if let Some(c) = modrm {
+            m.set_code(c);
+        }
+        m.set_memory_base(if x64 { GPR64[s] } else { GPR32[s] });
+        m.set_segment_prefix(Register::None);
+        if base == Register::None || (ins.memory_displ_size() == 0 && ins.memory_displacement64() != 0) {
+            m.set_memory_displ_size(if x64 { 8 } else { 4 });
+        }
+        let seg = s as u8;
+        self.op(pc, 0, |a| if x64 { a.mov(spill, ASM64[s]).unwrap() } else { a.mov(spill, ASM32[s]).unwrap() });
+        self.op_seg(pc, seg, |a| {
+            if x64 {
+                a.mov(ASM64[s], segbase).unwrap();
+                if let Some(b) = base_idx {
+                    a.lea(ASM64[s], qword_ptr(ASM64[s] + ASM64[b])).unwrap();
+                }
+            } else {
+                a.mov(ASM32[s], segbase).unwrap();
+                if let Some(b) = base_idx {
+                    a.lea(ASM32[s], dword_ptr(ASM32[s] + ASM32[b])).unwrap();
+                }
+            }
+        });
+        self.op_seg(pc, seg, |a| a.add_instruction(m).unwrap());
+        self.op(pc, 0, |a| if x64 { a.mov(ASM64[s], spill).unwrap() } else { a.mov(ASM32[s], spill).unwrap() });
+        Ok(())
+    }
+
     /// Push the guest return address (from a constant next to the block). Flags-free.
     fn push_return(&mut self, pc: u64, next: u64, restore: u8) {
         if self.x64() {
@@ -342,14 +459,71 @@ impl<'a> Em<'a> {
     }
 }
 
+const GPR64: [Register; 16] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::RBX,
+    Register::RSP,
+    Register::RBP,
+    Register::RSI,
+    Register::RDI,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
+];
+const GPR32: [Register; 8] = [Register::EAX, Register::ECX, Register::EDX, Register::EBX, Register::ESP, Register::EBP, Register::ESI, Register::EDI];
+const ASM64: [AsmRegister64; 16] = [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15];
+const ASM32: [AsmRegister32; 8] = [eax, ecx, edx, ebx, esp, ebp, esi, edi];
+
+/// The effective segment of an instruction's memory operand.
+fn seg_of(ins: &Instruction) -> Register {
+    if ins.segment_prefix() != Register::None {
+        ins.segment_prefix()
+    } else {
+        ins.memory_segment()
+    }
+}
+
+/// Whether the instruction has an explicit memory operand through FS or GS that must be rewritten.
+fn needs_seg_rewrite(ins: &Instruction) -> bool {
+    (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory)
+        && matches!(seg_of(ins), Register::FS | Register::GS)
+        && !matches!(ins.mnemonic(), Mnemonic::Lea | Mnemonic::Nop)
+}
+
+/// A GPR (by index) that the instruction neither reads nor writes, explicitly or implicitly.
+fn scratch_for(ins: &Instruction, mode: Mode) -> Option<usize> {
+    let mut factory = InstructionInfoFactory::new();
+    let info = factory.info(ins);
+    let mut used = [false; 16];
+    for u in info.used_registers() {
+        let f = u.register().full_register();
+        if f.is_gpr64() {
+            used[f.number()] = true;
+        }
+    }
+    for r in [ins.memory_base(), ins.memory_index()] {
+        if r != Register::None && r.full_register().is_gpr64() {
+            used[r.full_register().number()] = true;
+        }
+    }
+    used[4] = true; // never RSP
+    let n = if mode == Mode::X64 { 16 } else { 8 };
+    (0..n).find(|&i| !used[i])
+}
+
 fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
     use Mnemonic::*;
-    let seg = ins.segment_prefix();
-    let has_mem = (0..ins.op_count()).any(|i| {
+    let has_string_mem = (0..ins.op_count()).any(|i| {
         matches!(
             ins.op_kind(i),
-            OpKind::Memory
-                | OpKind::MemorySegSI
+            OpKind::MemorySegSI
                 | OpKind::MemorySegESI
                 | OpKind::MemorySegRSI
                 | OpKind::MemorySegDI
@@ -357,9 +531,11 @@ fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
                 | OpKind::MemorySegRDI
         )
     });
-    let fs_gs = |r: Register| r == Register::FS || r == Register::GS;
-    if has_mem && (fs_gs(seg) || fs_gs(ins.memory_segment())) && ins.mnemonic() != Lea && ins.mnemonic() != Nop {
-        return Some("fs:/gs: segment access (segment virtualization not implemented yet)");
+    if has_string_mem && matches!(ins.segment_prefix(), Register::FS | Register::GS) {
+        return Some("string instruction with an fs:/gs: override");
+    }
+    if ins.mnemonic() == Xlatb && matches!(seg_of(ins), Register::FS | Register::GS) {
+        return Some("xlat with an fs:/gs: override");
     }
     for i in 0..ins.op_count() {
         if ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register() {
@@ -464,7 +640,14 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
 
         match ins.flow_control() {
             FlowControl::Next => {
-                em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
+                if needs_seg_rewrite(&ins) {
+                    if let Err(r) = em.seg_rewrite(&ins) {
+                        em.exit_site(ip, Exit::Unsupported { pc: ip, reason: r }, ip);
+                        break;
+                    }
+                } else {
+                    em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
+                }
                 ip = next;
                 if next >= page_end {
                     fallthrough = Some(next); // don't run past the page we validated
@@ -499,7 +682,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                     if !ok || ins.code() != em.a.instructions()[before].code() {
                         return Err(Exit::Unsupported { pc: ip, reason: "unusual loop/jcxz form" });
                     }
-                    em.metas.push(Meta { guest_pc: ip, restore: 0 });
+                    em.metas.push(Meta { guest_pc: ip, restore: 0, seg: NO_SEG });
                     em.link(ip, next, None);
                     em.a.set_label(&mut taken).unwrap();
                     em.link(ip, target, None);

@@ -36,6 +36,10 @@ impl From<MemError> for Error {
 
 const PAGE: u64 = 0x1000;
 
+/// The Windows x64 host's 32-bit compatibility-mode code selector, used for native execution of
+/// x86 translations. Unrelated to the guest-visible selectors in `Vcpu::set_code_selectors`.
+const HOST_CS32: u16 = 0x23;
+
 #[derive(Clone, Copy)]
 struct Mapping {
     size: u64,
@@ -416,7 +420,8 @@ impl Vcpu {
                     self.stubs.enter
                 }
                 Mode::X86 => {
-                    self.ctx_mut().far_ptr = host | (u64::from(self.code_selectors.0) << 32);
+                    // The host's native compatibility-mode selector, not the guest-visible one.
+                    self.ctx_mut().far_ptr = host | (u64::from(HOST_CS32) << 32);
                     self.stubs.enter32
                 }
             };
@@ -477,12 +482,12 @@ impl Vcpu {
         })
     }
 
-    /// Effective address of a memory operand, with flat CS/DS/ES/SS (base 0). FS/GS bases are not
-    /// virtualized yet.
+    /// Effective address of a memory operand: flat CS/DS/ES/SS (base 0), guest FS/GS bases.
     fn effective_address(&self, ins: &Instruction) -> Result<u64, Fault> {
         let ea = ins.virtual_address(0, 0, |reg, _, _| match reg {
             Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
-            Register::FS | Register::GS => None,
+            Register::FS => Some(self.state().fs_base),
+            Register::GS => Some(self.state().gs_base),
             r => self.gpr_value(r),
         });
         let ea = ea.ok_or(Fault::GeneralProtection)?;
@@ -614,6 +619,10 @@ impl Vcpu {
                 let v = self.ctx().spill[slot];
                 self.state_mut().gpr[r] = v;
             }
+        }
+        if meta.seg != translate::NO_SEG {
+            let v = self.ctx().spill[SPILL_SEG];
+            self.state_mut().gpr[meta.seg as usize] = v;
         }
         let fault = match code {
             // Access violation, guard page, stack overflow (a guard page inside the TEB stack bounds).
