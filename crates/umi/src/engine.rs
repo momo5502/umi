@@ -1063,7 +1063,9 @@ impl Vcpu {
     /// just the blocks on its pages are dropped.
     fn hooks_changed(&mut self, start: u64, end: u64) {
         self.policy.hooks = self.hooks.values().copied().collect();
-        self.invalidate_local(start, end);
+        if start < end {
+            self.invalidate_local(start, end);
+        }
     }
 
     /// Exit with `Exit::Hook` before every instruction (slow).
@@ -1295,7 +1297,7 @@ impl Vcpu {
     /// Drop this vCPU's blocks with code in `[lo, hi)` (check mode: no peers exist).
     fn invalidate_local(&mut self, lo: u64, hi: u64) {
         let first = lo & !(PAGE - 1);
-        let hi = hi.max(lo + 1);
+        let hi = hi.max(lo.saturating_add(1));
         if (hi - first) / PAGE > self.page_blocks.len() as u64 {
             // A range wider than what is cached: visit the cached pages instead of the range's.
             let pages: Vec<u64> = self.page_blocks.keys().copied().filter(|&p| p >= first && p < hi).collect();
@@ -1311,7 +1313,8 @@ impl Vcpu {
             for id in self.page_blocks.remove(&page).unwrap_or_default() {
                 self.kill_block(id);
             }
-            page += PAGE;
+            let Some(next) = page.checked_add(PAGE) else { break };
+            page = next;
         }
     }
 

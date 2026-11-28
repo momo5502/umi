@@ -1,5 +1,5 @@
 //! Changing hooks and traps on a warm cache: only the affected translations change, and the
-//! change takes effect at once. Addresses 0x0C00_0000..0x0C20_0000.
+//! change takes effect at once. Addresses 0x0C00_0000..0x0C30_0000.
 
 use iced_x86::code_asm::*;
 use std::sync::Arc;
@@ -84,4 +84,19 @@ fn traps_toggled_on_a_warm_cache() {
     cpu.set_trap(TrapInsn::Cpuid, false);
     assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
     assert_eq!(cpu.stats.cache_flushes, flushes, "trap changes don't flush the cache");
+}
+
+#[test]
+fn empty_and_top_of_address_space_hook_ranges() {
+    let base = 0x0C20_0000;
+    let (_e, mut cpu) = guest(base, |a| {
+        a.syscall().unwrap();
+    });
+    let a = cpu.add_exec_hook(u64::MAX, u64::MAX);
+    let b = cpu.add_exec_hook(base + 0x10, base);
+    let c = cpu.add_exec_hook(u64::MAX - 0x1000, u64::MAX);
+    assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    for h in [a, b, c] {
+        cpu.remove_exec_hook(h);
+    }
 }
