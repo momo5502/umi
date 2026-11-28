@@ -1,0 +1,61 @@
+//! x87 instruction-pointer transparency: state saves report guest PCs, not cache addresses.
+//! Ranges 0x0B20_0000..0x0B3F_0000.
+
+use iced_x86::code_asm::*;
+use iced_x86::BlockEncoderOptions;
+use umi::{reg, Engine, Exit, Mode, Prot, Vcpu};
+
+fn guest(base: u64, bits: u32, f: impl FnOnce(&mut CodeAssembler) -> Vec<CodeLabel>) -> (std::sync::Arc<Engine>, Vcpu, Vec<u64>) {
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1_0000, Prot::RX).unwrap();
+    engine.map(base + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
+    let mut a = CodeAssembler::new(bits).unwrap();
+    let ls = f(&mut a);
+    let res = a.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+    engine.write(base, &res.inner.code_buffer).unwrap();
+    let labels = ls.iter().map(|l| res.label_ip(l).unwrap()).collect();
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    if bits == 32 {
+        cpu.set_mode(Mode::X86);
+    }
+    cpu.state_mut().rip = base;
+    cpu.state_mut().gpr[reg::RSP] = base + 0x1_FF00;
+    (engine, cpu, labels)
+}
+
+#[test]
+fn x86_fnstenv_get_pc_trick_sees_the_guest_address() {
+    // The classic shellcode idiom: fldz ; fnstenv [esp-12] ; pop eax  -> eax = address of fldz.
+    let (_e, mut cpu, l) = guest(0x0B20_0000, 32, |a| {
+        let mut fl = a.create_label();
+        a.nop().unwrap();
+        a.set_label(&mut fl).unwrap();
+        a.fldz().unwrap();
+        a.fnstenv(ptr(esp - 12)).unwrap();
+        a.pop(eax).unwrap();
+        a.sysenter().unwrap();
+        vec![fl]
+    });
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RAX] as u32, l[0] as u32);
+}
+
+#[test]
+fn fxsave64_reports_the_guest_fip() {
+    let base = 0x0B30_0000;
+    let area = base + 0x1_0000;
+    let (e, mut cpu, l) = guest(base, 64, |a| {
+        let mut fl = a.create_label();
+        a.set_label(&mut fl).unwrap();
+        a.fld1().unwrap();
+        a.mov(rbx, area).unwrap();
+        a.fxsave64(ptr(rbx)).unwrap();
+        a.fstp(st0).unwrap();
+        a.syscall().unwrap();
+        vec![fl]
+    });
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    let mut fip = [0u8; 8];
+    e.read(area + 8, &mut fip).unwrap();
+    assert_eq!(u64::from_le_bytes(fip), l[0]);
+}

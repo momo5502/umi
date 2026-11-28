@@ -861,6 +861,14 @@ impl Vcpu {
                             Ok(None) => {}
                         }
                     }
+                    SiteKind::FipFixup { ins } => {
+                        // The instruction itself already executed (and was charged).
+                        self.fix_fip(&ins);
+                        self.state_mut().rip = ins.next_ip();
+                        if tf {
+                            return step(self);
+                        }
+                    }
                     SiteKind::Flags { ins } => {
                         self.state_mut().rip = ins.ip();
                         if let Err(fault) = self.flags_insn(&ins) {
@@ -922,6 +930,25 @@ impl Vcpu {
                 },
                 r => panic!("umi: corrupt exit reason {r:#x}"),
             }
+        }
+    }
+
+    /// After a native x87 environment/state save: replace the FIP it stored, a code-cache address,
+    /// with the guest PC of that x87 instruction. Leaves the area alone if FIP isn't in the cache.
+    fn fix_fip(&mut self, ins: &Instruction) {
+        use iced_x86::Mnemonic::*;
+        let Ok(area) = self.effective_address(ins) else { return };
+        // (offset of FIP, width): fnstenv/fnsave use the 32-bit protected-mode layout; the
+        // FXSAVE legacy region (also the start of XSAVE areas) has FIP at 8, 64-bit wide with REX.W.
+        let (off, width) = match ins.mnemonic() {
+            Fnstenv | Fstenv | Fnsave | Fsave => (12u64, 4usize),
+            Fxsave64 | Xsave64 | Xsaveopt64 | Xsavec64 | Xsaves64 => (8, 8),
+            _ => (8, 4),
+        };
+        let Ok(fip) = self.load(area + off, width) else { return };
+        let guest = self.block_at_host(fip).and_then(|b| b.meta_at(fip)).map(|m| m.guest_pc).filter(|&g| g != 0);
+        if let Some(g) = guest {
+            let _ = self.engine.guest_store(area + off, &g.to_le_bytes()[..width]);
         }
     }
 

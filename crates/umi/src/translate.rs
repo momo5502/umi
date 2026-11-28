@@ -48,6 +48,9 @@ pub enum SiteKind {
     SegLoad { ins: Instruction },
     /// `popf` (always) and `pushf` (while single-stepping), emulated so TF stays virtual.
     Flags { ins: Instruction },
+    /// An x87/SSE state save that just ran natively: its saved FIP is a code-cache address, which
+    /// the dispatcher rewrites to the guest PC.
+    FipFixup { ins: Instruction },
     /// Block-entry budget check failed: the block at `pc` needs `n` more instructions than remain.
     /// Nothing of the block has executed.
     Budget { pc: u64, n: usize },
@@ -743,6 +746,12 @@ fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
     }
 }
 
+/// Instructions that store the x87 last-instruction pointer (FIP).
+pub fn is_fpu_env_save(ins: &Instruction) -> bool {
+    use Mnemonic::*;
+    matches!(ins.mnemonic(), Fnstenv | Fstenv | Fnsave | Fsave | Fxsave | Fxsave64 | Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64 | Xsaves | Xsaves64)
+}
+
 fn is_far(ins: &Instruction) -> bool {
     use Mnemonic::*;
     matches!(ins.mnemonic(), Retf | Iret | Iretd | Iretq)
@@ -849,6 +858,16 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
 
         use Mnemonic::*;
+        if is_fpu_env_save(&ins) {
+            // Run it natively, then fix up the FIP it stored (rewritten fs:/gs: operands excluded).
+            if needs_seg_rewrite(&ins) {
+                em.exit_site(ip, Exit::Unsupported { pc: ip, reason: "x87 state save through fs:/gs:" }, ip);
+                break;
+            }
+            em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
+            em.site(ip, SiteKind::FipFixup { ins });
+            break;
+        }
         if matches!(ins.mnemonic(), Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq)
             || (policy.single_step && matches!(ins.mnemonic(), Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq))
         {
