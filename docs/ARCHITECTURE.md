@@ -181,6 +181,14 @@ recovery metadata (§10).
     preserved in a non-WoW64 process.
   - Host TLS and GS preserved throughout.
   - DS/ES/FS selector state and limits across transitions. KVM's backend reloads DS/ES to avoid stale limits.
+- **S3 result (Windows 10.0.26300):** 64→32→64 works, and so does a 32-bit fault → VEH → redirect to
+  the 64-bit exit (set SegCs = 0x33). Continuing directly from VEH with SegCs = 0x23 resumes in **64-bit**
+  mode, so CS is not honored on that path. **Rule:** VEH never resumes compat code directly. It continues
+  at a 64-bit trampoline (`jmp far [ctx.far]`), or exits and re-enters through `enter32`.
+- **Guest stack faults (omp probe):** a fault with garbage RSP terminates the process before VEH runs.
+  A fault near a guard page works when the enter/exit stubs swap TEB StackBase/StackLimit/DeallocationStack
+  to the guest stack bounds. That swap is the plan of record. Behavior with garbage RSP waits on momo's
+  decision (contract C vs. check B).
 - **Fallback** if a host forbids compat mode: lower 32-bit blocks into 64-bit code with explicit 32-bit
   address wrap, stack widths and legacy semantics. That is slower but contained in the translator.
   FEX's CS-descriptor-driven decode is the reference.

@@ -21,18 +21,21 @@ written into sogen.
 Goal: prove or kill the risky assumptions before writing the translator. Every item produces a test
 in `spikes/` plus a short result note in `docs/spike-results.md`.
 
-- [ ] S0: Cargo workspace, CI build (MSVC), `host::detect()` capability probe
+- [x] S0 (CI still open): Cargo workspace, CI build (MSVC), `host::detect()` capability probe
       (FSGSBASE, XSAVE features/size, AVX/AVX2/AVX-512, CET status).
-- [ ] S1: hand-written cache code entered via the dispatcher. Measure the enter/exit round trip with XSAVE.
-- [ ] S2: VEH fault in cache code. Capture, recover state, return an `Exit`, resume with NtContinue / normal re-entry.
+- [x] S1: hand-written cache code entered via the dispatcher. Measure the enter/exit round trip with XSAVE.
+- [x] S2 (guest-stack cases: omp probe; TEB-bounds swap integration open): VEH fault in cache code. Capture, recover state, return an `Exit`, resume with NtContinue / normal re-entry.
       Guest-RSP cases: unmapped RSP, valid custom stack outside the TEB limits, near the guard page, bytes
       around RSP unchanged.
-- [ ] S3: compat mode. 64→32→64 via selector 0x23, a fault in 32-bit code → VEH → resume in
+- [x] S3 (direct VEH continue into 0x23 fails; trampoline path passes): compat mode. 64→32→64 via selector 0x23, a fault in 32-bit code → VEH → resume in
       compat mode, SegCs preserved, host GS/TLS intact, DS/ES/FS selector and limit behavior.
 - [ ] S4: engine-owned FS base below 4 GiB. Check stability under preemption, faults and guest selector
       loads; fall back to the TLS slot. Measure the cost of each context-access form.
 - [ ] S5: IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
       table, straight-line ALU. Compare against native and QBDI.
+- [ ] S2b: S2 coverage gaps: YMM upper halves, x87 state and MXCSR across VEH/NtContinue, repaired-fault
+      retry, explicit host nonvolatile-register canaries for S1/S2.
+- [ ] S2c: integrate TEB stack-bounds swap (StackBase/StackLimit/DeallocationStack) into enter/exit.
 - [ ] S6: `VirtualAlloc2` placeholder reservation: atomic fixed map, collision failure, low-4 GiB pool.
 
 Exit criterion: every gate is either confirmed, or its fallback is **demonstrated on the gate's
