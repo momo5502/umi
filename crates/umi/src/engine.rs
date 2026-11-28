@@ -674,6 +674,8 @@ pub struct Vcpu {
     near: Vec<Arc<NearRegion>>,
     blocks: Vec<Block>,
     by_guest: HashMap<(u64, Mode), usize>,
+    /// Blocks containing instructions a trap can select (see `set_trap`).
+    trap_blocks: Vec<usize>,
     by_host: BTreeMap<u64, usize>,
     sites: Vec<Site>,
     mode: Mode,
@@ -905,6 +907,7 @@ impl Vcpu {
             near: Vec::new(),
             blocks: Vec::new(),
             by_guest: HashMap::new(),
+            trap_blocks: Vec::new(),
             by_host: BTreeMap::new(),
             sites: Vec::new(),
             mode: Mode::X64,
@@ -1046,15 +1049,21 @@ impl Vcpu {
         let id = self.next_hook;
         self.next_hook += 1;
         self.hooks.insert(id, (start, end));
-        let ranges: Vec<_> = self.hooks.values().copied().collect();
-        self.set_policy(|p| p.hooks = ranges);
+        self.hooks_changed(start, end);
         HookId(id)
     }
 
     pub fn remove_exec_hook(&mut self, id: HookId) {
-        self.hooks.remove(&id.0);
-        let ranges: Vec<_> = self.hooks.values().copied().collect();
-        self.set_policy(|p| p.hooks = ranges);
+        if let Some((start, end)) = self.hooks.remove(&id.0) {
+            self.hooks_changed(start, end);
+        }
+    }
+
+    /// The hook set changed in `[start, end)`. Only translations of code there depend on it, so
+    /// just the blocks on its pages are dropped.
+    fn hooks_changed(&mut self, start: u64, end: u64) {
+        self.policy.hooks = self.hooks.values().copied().collect();
+        self.invalidate_local(start, end);
     }
 
     /// Exit with `Exit::Hook` before every instruction (slow).
@@ -1064,12 +1073,17 @@ impl Vcpu {
 
     /// Make `insn` exit with `Exit::Trap` instead of executing natively.
     pub fn set_trap(&mut self, insn: TrapInsn, on: bool) {
-        self.set_policy(|p| {
-            p.traps.retain(|&t| t != insn);
-            if on {
-                p.traps.push(insn);
-            }
-        });
+        if self.policy.traps.contains(&insn) == on {
+            return;
+        }
+        // Only blocks containing such an instruction translate differently.
+        self.policy.traps.retain(|&t| t != insn);
+        if on {
+            self.policy.traps.push(insn);
+        }
+        for id in core::mem::take(&mut self.trap_blocks) {
+            self.kill_block(id);
+        }
     }
 
     fn reset_ibl(&mut self) {
@@ -1101,6 +1115,7 @@ impl Vcpu {
         self.incoming.clear();
         self.blocks.clear();
         self.by_guest.clear();
+        self.trap_blocks.clear();
         self.by_host.clear();
         self.sites.clear();
         for c in &mut self.caches {
@@ -1225,6 +1240,9 @@ impl Vcpu {
                 snapshot: out.snapshot,
             });
             self.by_host.insert(host, id);
+            if out.trappable {
+                self.trap_blocks.push(id);
+            }
             {
                 let b = &self.blocks[id];
                 // Exactly the pages the decoded source bytes touch.
@@ -1276,12 +1294,18 @@ impl Vcpu {
 
     /// Drop this vCPU's blocks with code in `[lo, hi)` (check mode: no peers exist).
     fn invalidate_local(&mut self, lo: u64, hi: u64) {
-        let mut page = lo & !(PAGE - 1);
-        while page < hi.max(lo + 1) {
+        let first = lo & !(PAGE - 1);
+        let hi = hi.max(lo + 1);
+        let pages: Vec<u64> = if (hi - first) / PAGE > self.page_blocks.len() as u64 {
+            // A range wider than what is cached: visit the cached pages instead of the range's.
+            self.page_blocks.keys().copied().filter(|&p| p >= first && p < hi).collect()
+        } else {
+            (first..hi).step_by(PAGE as usize).collect()
+        };
+        for page in pages {
             for id in self.page_blocks.remove(&page).unwrap_or_default() {
                 self.kill_block(id);
             }
-            page += PAGE;
         }
     }
 

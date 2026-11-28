@@ -1,0 +1,66 @@
+//! Changing hooks and traps on a warm cache: only the affected translations change, and the
+//! change takes effect at once. Addresses 0x0C00_0000..0x0C20_0000.
+
+use iced_x86::code_asm::*;
+use std::sync::Arc;
+use umi::{reg, Engine, Exit, Prot, TrapInsn, Vcpu};
+
+fn guest(base: u64, f: impl FnOnce(&mut CodeAssembler)) -> (Arc<Engine>, Vcpu) {
+    let e = Engine::new().unwrap();
+    e.map(base, 0x1_0000, Prot::RX).unwrap();
+    e.map(base + 0x8_0000, 0x1_0000, Prot::RW).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    f(&mut a);
+    e.write(base, &a.assemble(base).unwrap()).unwrap();
+    let mut cpu = Vcpu::new(&e).unwrap();
+    cpu.state_mut().gpr[reg::RSP] = base + 0x8_FF00;
+    (e, cpu)
+}
+
+fn run_from(cpu: &mut Vcpu, pc: u64) -> Exit {
+    cpu.state_mut().rip = pc;
+    cpu.run()
+}
+
+#[test]
+fn hooks_added_and_removed_on_a_warm_cache() {
+    let base = 0x0C00_0000;
+    let (_e, mut cpu) = guest(base, |a| {
+        a.mov(eax, 1).unwrap();
+        a.add(eax, 2).unwrap();
+        a.syscall().unwrap();
+    });
+    assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    let flushes = cpu.stats.cache_flushes;
+    // A hook on the second instruction of an already translated block.
+    let h = cpu.add_exec_hook(base + 5, base + 6);
+    assert_eq!(run_from(&mut cpu, base), Exit::Hook { pc: base + 5 });
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RAX], 3);
+    cpu.remove_exec_hook(h);
+    assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }), "a removed hook no longer fires");
+    // A large range (a whole image section) behaves the same.
+    let h = cpu.add_exec_hook(base, base + 0x4000_0000);
+    assert_eq!(run_from(&mut cpu, base), Exit::Hook { pc: base });
+    cpu.remove_exec_hook(h);
+    assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    assert_eq!(cpu.stats.cache_flushes, flushes, "hook changes don't flush the cache");
+}
+
+#[test]
+fn traps_toggled_on_a_warm_cache() {
+    let base = 0x0C10_0000;
+    let (_e, mut cpu) = guest(base, |a| {
+        a.xor(eax, eax).unwrap();
+        a.cpuid().unwrap();
+        a.mov(ecx, 5).unwrap();
+        a.syscall().unwrap();
+    });
+    assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    let flushes = cpu.stats.cache_flushes;
+    cpu.set_trap(TrapInsn::Cpuid, true);
+    assert!(matches!(run_from(&mut cpu, base), Exit::Trap { insn: TrapInsn::Cpuid, .. }));
+    cpu.set_trap(TrapInsn::Cpuid, false);
+    assert!(matches!(run_from(&mut cpu, base), Exit::Syscall { .. }));
+    assert_eq!(cpu.stats.cache_flushes, flushes, "trap changes don't flush the cache");
+}

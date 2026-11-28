@@ -171,6 +171,8 @@ pub struct Output {
     pub source_end: u64,
     /// Check mode: the source bytes `[pc, source_end)` as translated.
     pub snapshot: Vec<u8>,
+    /// The block contains an instruction that `Policy::traps` can select.
+    pub trappable: bool,
 }
 
 const R_RCX: u8 = 1 << SPILL_RCX;
@@ -194,6 +196,8 @@ struct Em<'a> {
     source_end: u64,
     /// Check-mode source checks: (stub label, resume label, check from, resume pc on failure).
     checks: Vec<(CodeLabel, CodeLabel, u64, u64, bool)>,
+    /// The block contains an instruction `Policy::traps` can select (so trap changes affect it).
+    trappable: bool,
 }
 
 impl<'a> Em<'a> {
@@ -210,6 +214,7 @@ impl<'a> Em<'a> {
             entry: None,
             source_end: 0,
             checks: Vec::new(),
+            trappable: false,
         }
     }
 
@@ -1083,6 +1088,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
             Xgetbv => Some(TrapInsn::Xgetbv),
             _ => None,
         };
+        em.trappable |= trapped.is_some();
         if let Some(t) = trapped.filter(|t| policy.traps.contains(t)) {
             em.exit_site(ip, Exit::Trap { insn: t, pc: ip, next }, next);
             break;
@@ -1314,7 +1320,7 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
     let entry_offset = em.entry.map_or(0, |l| (res.label_ip(&l).unwrap() - host_ip) as u32);
-    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end, snapshot })
+    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end, snapshot, trappable: em.trappable })
 }
 
 /// The IBL miss stub for `mode` (target in RCX, RAX/RCX spilled): what empty table entries point to.
