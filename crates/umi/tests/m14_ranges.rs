@@ -1,0 +1,125 @@
+//! Range-granular memory management (what an OS-level embedder needs): protect/unmap page subranges
+//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0BF0_0000.
+
+use iced_x86::code_asm::*;
+use umi::{reg, Access, Engine, Error, Exit, Fault, Prot, Vcpu};
+
+const PAGE: u64 = 0x1000;
+
+#[test]
+fn protect_a_page_inside_a_mapping() {
+    let e = Engine::new().unwrap();
+    let base = 0x0B80_0000;
+    e.map(base, 4 * PAGE, Prot::RW).unwrap();
+    e.protect_range(base + PAGE, PAGE, Prot::R).unwrap();
+    // Host writes ignore guest protection; guest stores see it.
+    e.write(base + PAGE, &[1]).unwrap();
+    let code = 0x0B81_0000;
+    e.map(code, PAGE, Prot::RX).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(rax, base).unwrap();
+    a.mov(byte_ptr(rax), 1).unwrap();
+    a.mov(byte_ptr(rax + 0x2000), 3).unwrap();
+    a.mov(byte_ptr(rax + 0x1000), 2).unwrap();
+    a.syscall().unwrap();
+    e.write(code, &a.assemble(code).unwrap()).unwrap();
+    e.map(0x0B82_0000, 0x1_0000, Prot::RW).unwrap();
+    let mut cpu = Vcpu::new(&e).unwrap();
+    // Faults are delivered on the guest stack (the native-stack contract): it must be mapped.
+    cpu.state_mut().gpr[reg::RSP] = 0x0B82_FF00;
+    cpu.state_mut().rip = code;
+    let fault = cpu.run();
+    assert!(
+        matches!(fault, Exit::Fault { fault: Fault::Access { addr, access: Access::Write }, .. } if addr == base + PAGE),
+        "{fault:?}"
+    );
+    let mut b = [0u8; 1];
+    e.read(base + 2 * PAGE, &mut b).unwrap();
+    assert_eq!(b[0], 3, "neighbours keep their protection");
+    // Back to RW: the store goes through.
+    e.protect_range(base, 4 * PAGE, Prot::RW).unwrap();
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    e.read(base + PAGE, &mut b).unwrap();
+    assert_eq!(b[0], 2);
+}
+
+#[test]
+fn protect_across_adjacent_mappings_and_holes() {
+    let e = Engine::new().unwrap();
+    let base = 0x0B90_0000;
+    e.map(base, 2 * PAGE, Prot::RW).unwrap();
+    e.map(base + 2 * PAGE, 2 * PAGE, Prot::RW).unwrap();
+    e.protect_range(base + PAGE, 2 * PAGE, Prot::R).unwrap();
+    assert!(matches!(e.protect_range(base, 8 * PAGE, Prot::R), Err(Error::NotMapped)), "a hole");
+}
+
+#[test]
+fn unmap_the_middle_of_a_mapping() {
+    let e = Engine::new().unwrap();
+    let base = 0x0BA0_0000;
+    e.map(base, 4 * PAGE, Prot::RW).unwrap();
+    e.write(base, &[7]).unwrap();
+    e.write(base + 3 * PAGE, &[8]).unwrap();
+    e.unmap_range(base + PAGE, 2 * PAGE).unwrap();
+    let mut b = [0u8; 1];
+    e.read(base, &mut b).unwrap();
+    assert_eq!(b[0], 7);
+    e.read(base + 3 * PAGE, &mut b).unwrap();
+    assert_eq!(b[0], 8);
+    assert!(e.read(base + PAGE, &mut b).is_err());
+    // The hole can be mapped again.
+    e.map(base + PAGE, PAGE, Prot::R).unwrap();
+    e.unmap_range(base, 4 * PAGE).unwrap();
+    assert!(e.read(base, &mut b).is_err());
+    // Unmapping nothing is fine.
+    e.unmap_range(base, 4 * PAGE).unwrap();
+}
+
+#[test]
+fn reserved_space_stays_ours_until_released() {
+    let e = Engine::new().unwrap();
+    let base = 0x0BB0_0000;
+    e.reserve(base, 0x4_0000).unwrap();
+    assert!(e.owns(base) && e.owns(base + 0x3_FFFF) && !e.owns(base + 0x4_0000));
+    // Mapping and unmapping inside keeps the reservation.
+    e.map(base + 0x1_0000, PAGE, Prot::RW).unwrap();
+    e.unmap_range(base + 0x1_0000, PAGE).unwrap();
+    assert!(e.owns(base + 0x1_0000));
+    e.release(base, 0x4_0000);
+    assert!(!e.owns(base));
+    // Released space is the host's again: something else can be mapped there.
+    e.map(base, PAGE, Prot::RW).unwrap();
+}
+
+#[test]
+fn partial_release_keeps_the_rest() {
+    let e = Engine::new().unwrap();
+    let base = 0x0BC0_0000;
+    e.reserve(base, 0x4_0000).unwrap();
+    e.release(base + 0x1_0000, 0x1_0000);
+    assert!(e.owns(base));
+    assert!(e.owns(base + 0x2_0000));
+    assert!(!e.owns(base + 0x1_0000));
+}
+
+#[test]
+fn guest_code_on_a_split_mapping_is_invalidated() {
+    let e = Engine::new().unwrap();
+    let code = 0x0BD0_0000;
+    e.map(code, 2 * PAGE, Prot::RX).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(eax, 1).unwrap();
+    a.syscall().unwrap();
+    e.write(code + PAGE, &a.assemble(code + PAGE).unwrap()).unwrap();
+    let mut cpu = Vcpu::new(&e).unwrap();
+    e.map(0x0BD1_0000, 0x1_0000, Prot::RW).unwrap();
+    cpu.state_mut().gpr[reg::RSP] = 0x0BD1_FF00;
+    cpu.state_mut().rip = code + PAGE;
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    e.protect_range(code + PAGE, PAGE, Prot::R).unwrap();
+    cpu.state_mut().rip = code + PAGE;
+    assert!(
+        matches!(cpu.run(), Exit::Fault { fault: Fault::Access { access: Access::Execute, .. }, .. }),
+        "a translation of a page that lost execute permission must not run"
+    );
+}

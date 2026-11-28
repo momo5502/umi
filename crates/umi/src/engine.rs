@@ -161,6 +161,102 @@ impl Engine {
         Ok(())
     }
 
+    /// Split the mapping straddling `at` (if any) into two with the same protection.
+    fn split_at(maps: &mut BTreeMap<u64, Mapping>, at: u64) {
+        if let Some((&s, &m)) = maps.range(..at).next_back() {
+            if s + m.size > at {
+                maps.insert(s, Mapping { size: at - s, prot: m.prot });
+                maps.insert(at, Mapping { size: s + m.size - at, prot: m.prot });
+            }
+        }
+    }
+
+    /// Change the protection of `[addr, addr+size)` (page aligned), which must be fully mapped
+    /// (possibly by several mappings); mappings are split at the range's ends.
+    pub fn protect_range(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
+        if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
+            return Err(Error::Misaligned);
+        }
+        let end = addr.checked_add(size).ok_or(Error::Misaligned)?;
+        let mut maps = self.maps.write().unwrap();
+        if !Self::covered(&maps, addr, end) {
+            return Err(Error::NotMapped);
+        }
+        Self::split_at(&mut maps, addr);
+        Self::split_at(&mut maps, end);
+        self.forget_code_pages(addr, size);
+        self.forget_check_pages(addr, size);
+        self.space.lock().unwrap().protect(addr, size, prot)?;
+        for (_, m) in maps.range_mut(addr..end) {
+            m.prot = prot;
+        }
+        drop(maps);
+        self.invalidate(Some((addr, end)), None);
+        Ok(())
+    }
+
+    /// Unmap whatever is mapped in `[addr, addr+size)` (page aligned); mappings straddling the
+    /// range's ends are split and keep their outside parts.
+    pub fn unmap_range(&self, addr: u64, size: u64) -> Result<(), Error> {
+        if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
+            return Err(Error::Misaligned);
+        }
+        let end = addr.checked_add(size).ok_or(Error::Misaligned)?;
+        let mut maps = self.maps.write().unwrap();
+        Self::split_at(&mut maps, addr);
+        Self::split_at(&mut maps, end);
+        let inside: Vec<(u64, u64)> = maps.range(addr..end).map(|(&s, m)| (s, m.size)).collect();
+        if inside.is_empty() {
+            return Ok(());
+        }
+        self.forget_code_pages(addr, size);
+        self.forget_check_pages(addr, size);
+        {
+            let mut space = self.space.lock().unwrap();
+            for (s, n) in inside {
+                maps.remove(&s);
+                space.unmap(s, n);
+            }
+        }
+        drop(maps);
+        self.invalidate(Some((addr, end)), None);
+        Ok(())
+    }
+
+    /// Whether `[lo, hi)` is mapped without holes.
+    fn covered(maps: &BTreeMap<u64, Mapping>, lo: u64, hi: u64) -> bool {
+        let mut a = lo;
+        while a < hi {
+            match maps.range(..=a).next_back() {
+                Some((&s, m)) if s + m.size > a => a = s + m.size,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Reserve guest address space `[addr, addr+size)` (rounded out to 64 KiB) without mapping it,
+    /// so the host can't allocate there; later `map`s inside it succeed. Fails with `Occupied` if
+    /// the host owns any of it.
+    pub fn reserve(&self, addr: u64, size: u64) -> Result<(), Error> {
+        addr.checked_add(size).ok_or(Error::Misaligned)?;
+        let _maps = self.maps.write().unwrap();
+        self.space.lock().unwrap().reserve_range(addr, size).map_err(|_| Error::Occupied)
+    }
+
+    /// Drop the guest reservations inside `[addr, addr+size)`; host address space without guest
+    /// pages is given back.
+    pub fn release(&self, addr: u64, size: u64) {
+        let _maps = self.maps.write().unwrap();
+        self.space.lock().unwrap().release_range(addr, size.min(u64::MAX - addr));
+    }
+
+    /// Whether `addr` lies in host address space the engine holds for guest memory (mapped or
+    /// reserved). Anything else not free in the host belongs to the host.
+    pub fn owns(&self, addr: u64) -> bool {
+        self.space.lock().unwrap().owns(addr)
+    }
+
     pub fn unmap(&self, addr: u64) -> Result<(), Error> {
         let mut maps = self.maps.write().unwrap();
         let m = maps.remove(&addr).ok_or(Error::NotMapped)?;

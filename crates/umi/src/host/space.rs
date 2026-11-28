@@ -23,6 +23,9 @@ struct Reservation {
 #[derive(Default)]
 pub struct Space {
     res: BTreeMap<u64, Reservation>,
+    /// Guest address-space reservations (start -> end, granule aligned): their host reservations
+    /// stay even with no page committed, so the host can't take the range.
+    pins: BTreeMap<u64, u64>,
 }
 
 fn last_error() -> u32 {
@@ -58,8 +61,10 @@ impl Space {
                     continue;
                 }
             }
-            let gap_end = self.res.range(p..).next().map_or(hi, |(&b, _)| b.min(hi));
-            let got = unsafe { VirtualAlloc(p as *const _, (gap_end - p) as usize, MEM_RESERVE, PAGE_NOACCESS) };
+            // One granule per reservation: Windows can only release whole reservations, and
+            // guests free arbitrary granule ranges.
+            let gap_end = p + GRANULE;
+            let got = unsafe { VirtualAlloc(p as *const _, GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) };
             if got as u64 != p {
                 let err = last_error();
                 if !got.is_null() {
@@ -76,6 +81,62 @@ impl Space {
             p = gap_end;
         }
         Ok(())
+    }
+
+    fn pinned(&self, base: u64, size: u64) -> bool {
+        self.pins.range(..base + size).next_back().is_some_and(|(_, &e)| e > base)
+    }
+
+    /// Whether `addr` lies in host address space this space reserved.
+    pub fn owns(&self, addr: u64) -> bool {
+        self.res.range(..=addr).next_back().is_some_and(|(&b, r)| addr < b + r.size)
+    }
+
+    /// Reserve `[addr, addr+size)` (rounded out to granules) for later guest mappings.
+    pub fn reserve_range(&mut self, addr: u64, size: u64) -> Result<(), MemError> {
+        let lo = addr & !(GRANULE - 1);
+        let hi = (addr + size + GRANULE - 1) & !(GRANULE - 1);
+        self.reserve(lo, hi)?;
+        // Merge with overlapping or adjacent pins.
+        let (mut lo2, mut hi2) = (lo, hi);
+        let touching: Vec<u64> = self.pins.range(..=hi).filter(|(_, &e)| e >= lo).map(|(&b, _)| b).collect();
+        for b in touching {
+            let e = self.pins.remove(&b).unwrap();
+            lo2 = lo2.min(b);
+            hi2 = hi2.max(e);
+        }
+        self.pins.insert(lo2, hi2);
+        Ok(())
+    }
+
+    /// Drop guest reservations inside `[addr, addr+size)` and release host reservations that are
+    /// left without pages or pins.
+    pub fn release_range(&mut self, addr: u64, size: u64) {
+        let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
+        let pins: Vec<(u64, u64)> = self.pins.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
+        for (b, e) in pins {
+            self.pins.remove(&b);
+            // Keep the parts of a pin outside the released range.
+            if b < lo {
+                self.pins.insert(b, lo);
+            }
+            if e > hi {
+                self.pins.insert(hi, e);
+            }
+        }
+        let empty: Vec<u64> = self
+            .res
+            .range(..hi)
+            .filter(|(&b, r)| b + r.size > lo && r.pages == 0)
+            .map(|(&b, _)| b)
+            .collect();
+        for b in empty {
+            let size = self.res[&b].size;
+            if !self.pinned(b, size) {
+                unsafe { VirtualFree(b as *mut _, 0, MEM_RELEASE) };
+                self.res.remove(&b);
+            }
+        }
     }
 
     /// Commit zeroed pages `[addr, addr+size)` (page aligned; the caller guarantees no guest
@@ -104,7 +165,8 @@ impl Space {
             let base = self.res.range(..=a).next_back().map(|(&b, _)| b).unwrap();
             let r = self.res.get_mut(&base).unwrap();
             r.pages -= n / PAGE;
-            if r.pages == 0 {
+            let (pages, size) = (r.pages, r.size);
+            if pages == 0 && !self.pinned(base, size) {
                 unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
                 self.res.remove(&base);
             }
