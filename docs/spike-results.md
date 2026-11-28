@@ -67,7 +67,7 @@ The TEB field offsets used were `0x08`, `0x10` and `0x1478`. The DeallocationSta
 
 For the committed custom-stack cases, the nearest 128 bytes below guest RSP remained unchanged; the nearest changed byte was 441 bytes below RSP. The exception path did modify 1633 bytes within the 64 KiB below RSP. Therefore these runs do not demonstrate SysV red-zone corruption, nor do they prove universal red-zone preservation.
 
-The bounds swap establishes delivery for the tested guard-adjacent layout. It does not establish recovery with arbitrary garbage RSP, reserve exhaustion, nested exceptions, APC delivery or all stack-growth cases. Handling or explicitly accepting host-process termination with invalid guest RSP remains a separate product decision; accepting no live data below RSP does not itself resolve it.
+The bounds swap establishes delivery for the tested guard-adjacent layout. It does not establish recovery with arbitrary garbage RSP, reserve exhaustion, nested exceptions, APC delivery or all stack-growth cases. Momo explicitly accepted the native-stack contract: a guest fault with invalid RSP may terminate the host process. Stack-validity hardening is not part of the current contract.
 
 ## S3: compatibility mode in a normal x64 process
 
@@ -134,7 +134,7 @@ Command: `target/release/umi-spikes.exe s5` — exit 0. Best of five runs, 20,00
 | One call/return site | 3.35 | 5.75 | 1.71 |
 | Four-way indirect-jump table | 2.86 | 6.01 | 2.10 |
 
-The call workload returned the expected iteration count; the native and translated jump-table results matched. These measure generated all-hit IBL sequences, not a complete translator. The return site is predictable; misses, collisions, translation, invalidation, mixed-mode lookup, precise fault recovery inside IBL and broad return-target distributions are not covered. No QBDI baseline has run yet.
+The call workload returned the expected iteration count; the native and translated jump-table results matched. These measure generated all-hit IBL sequences, not a complete translator. The return site is predictable; misses, collisions, translation, invalidation, mixed-mode lookup, precise fault recovery inside IBL and broad return-target distributions are not covered. The later QBDI measurement below is a separate run.
 
 ## S6: Windows placeholder ownership
 
@@ -158,3 +158,16 @@ The identical bytes `31 C0 40 90 40 90`, decoded at guest PC `0x401000`, were tr
 | x86 | 5 | 2 |
 
 The translations had different cache addresses, and each returned the expected exit reason. This establishes the minimal mixed-mode decode/cache/execute path; it does not exercise mode-dependent IBL hits, invalidation, CS descriptor mutation or a complete mixed-mode translator.
+
+## QBDI baseline
+
+Built `bench/qbdi/build.bat` with `QBDI_DIR` pointing to the SDK extracted by claude-agent from the official QBDI 0.12.1 Windows x64 release. The independent build succeeded. Command: `bench/qbdi/out/bench.exe` — exit 0; wall time 70.76 seconds.
+
+No instrumentation callbacks; warm block cache; best of five runs of 20,000,000 iterations. Both QBDI return values matched native execution.
+
+| MASM kernel | Native TSC cycles / iteration | QBDI TSC cycles / iteration | Ratio |
+|---|---:|---:|---:|
+| Call/return loop | 8.19 | 754.98 | 92.19 |
+| Four-way indirect-jump table | 4.03 | 721.08 | 179.04 |
+
+These tiny branch-heavy kernels emphasize QBDI block-dispatch costs. They do not establish general application overhead or a general ranking of IR-based engines. Native timing differed materially from the earlier S5 samples; do not combine these numbers with separately measured Umi/S5 values to claim an engine speedup. A same-run comparison of complete translators and representative workloads remains future verification.

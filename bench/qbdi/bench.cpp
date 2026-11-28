@@ -20,18 +20,23 @@ static double native_cycles(uint64_t (*f)(uint64_t), uint64_t n, uint64_t* resul
     return best;
 }
 
+// Returns a negative value if any QBDI setup or execution step fails, so a failure can never be
+// reported as a timing sample.
 static double qbdi_cycles(uint64_t (*f)(uint64_t), uint64_t n, uint64_t* result) {
     QBDI::VM vm;
     uint8_t* stack = nullptr;
-    QBDI::allocateVirtualStack(vm.getGPRState(), 1 << 20, &stack);
-    vm.addInstrumentedModuleFromAddr(reinterpret_cast<QBDI::rword>(f));
+    if (!QBDI::allocateVirtualStack(vm.getGPRState(), 1 << 20, &stack)) return -1;
+    if (!vm.addInstrumentedModuleFromAddr(reinterpret_cast<QBDI::rword>(f))) return -2;
     QBDI::rword ret = 0;
-    vm.call(&ret, reinterpret_cast<QBDI::rword>(f), {QBDI::rword(1000)});  // warm the block cache
+    // Warm the block cache.
+    if (!vm.call(&ret, reinterpret_cast<QBDI::rword>(f), {QBDI::rword(1000)}) || ret != f(1000)) return -3;
     double best = 1e30;
     for (int i = 0; i < 5; i++) {
         uint64_t t0 = __rdtsc();
-        vm.call(&ret, reinterpret_cast<QBDI::rword>(f), {QBDI::rword(n)});
-        best = std::min(best, double(__rdtsc() - t0) / double(n));
+        bool ok = vm.call(&ret, reinterpret_cast<QBDI::rword>(f), {QBDI::rword(n)});
+        uint64_t t1 = __rdtsc();
+        if (!ok) return -4;
+        best = std::min(best, double(t1 - t0) / double(n));
     }
     *result = ret;
     QBDI::alignedFree(stack);
@@ -50,6 +55,12 @@ int main() {
         uint64_t rn = 0, rq = 0;
         double n = native_cycles(k.f, N, &rn);
         double q = qbdi_cycles(k.f, N, &rq);
+        if (q < 0) {
+            printf("  %-20s QBDI setup/execution failed (step %d)
+", k.name, int(-q));
+            ok = false;
+            continue;
+        }
         ok &= rn == rq;
         printf("  %-20s native %6.2f  qbdi %7.2f  TSC cycles/iter  (%.2fx)  results %s\n", k.name, n, q, q / n,
                rn == rq ? "match" : "DIFFER");
