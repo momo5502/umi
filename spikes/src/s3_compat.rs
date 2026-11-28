@@ -151,9 +151,7 @@ pub fn run() -> bool {
 
     // ---- c) VEH continues straight into compat mode; c') via a 64-bit far-jump trampoline ----
     let mut tramp_asm = CodeAssembler::new(64).unwrap();
-    let mut far = vec![0xFF, 0x2C, 0x25];
-    far.extend_from_slice(&((ctx_addr + OFF_FAR) as u32).to_le_bytes());
-    tramp_asm.db(&far).unwrap();
+    crate::rt::far_jmp_compat(&mut tramp_asm, ctx_addr + OFF_FAR);
     let tramp = mem.emit(&mut tramp_asm);
     for (name, t) in [("c) VEH continue into compat", 0u64), ("c') VEH continue via trampoline", tramp)] {
         let mut a = CodeAssembler::new(32).unwrap();

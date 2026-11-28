@@ -206,11 +206,8 @@ pub fn build_stubs_full(mem: &mut LowMem, ctx: u64, opts: StubOpts) -> Stubs {
     let mut a = enter_body();
     a.jmp(c(OFF_RIP)).unwrap();
     let enter = mem.emit(&mut a);
-    // jmp far m16:32 = FF /5, modrm 0x2C (mod 00, reg 5, rm 100 -> SIB), SIB 0x25 (absolute disp32).
     let mut a = enter_body();
-    let mut bytes = vec![0xFF, 0x2C, 0x25];
-    bytes.extend_from_slice(&((ctx + OFF_FAR) as u32).to_le_bytes());
-    a.db(&bytes).unwrap();
+    far_jmp_compat(&mut a, ctx + OFF_FAR);
     let enter32 = mem.emit(&mut a);
 
     // ---- exit (from cache code, with guest state live in registers) ----
@@ -296,4 +293,24 @@ pub fn call_enter32(stubs: &Stubs, ctx: &mut Context, eip: u32) -> u64 {
 
 pub fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Far-jump into compatibility mode through the m16:32 at `ptr` (absolute disp32), reloading SS first:
+/// after a SYSRET following an interrupt, AMD CPUs can leave SS's hidden state unusable, which only
+/// compatibility-mode stack accesses notice (the engine's stubs do the same).
+pub fn far_jmp_compat(a: &mut CodeAssembler, ptr: u64) {
+    let sel: u16;
+    // SAFETY: reading a segment register has no side effects.
+    unsafe { core::arch::asm!("mov {0:x}, ss", out(reg) sel, options(nomem, nostack, preserves_flags)) };
+    let mut ss_sel = a.create_label();
+    let mut go = a.create_label();
+    a.mov(ss, word_ptr(ss_sel)).unwrap();
+    a.jmp(go).unwrap();
+    a.set_label(&mut ss_sel).unwrap();
+    a.dw(&[sel]).unwrap();
+    a.set_label(&mut go).unwrap();
+    // jmp far m16:32 = FF /5, modrm 0x2C (mod 00, reg 5, rm 100 -> SIB), SIB 0x25 (absolute disp32).
+    let mut bytes = vec![0xFF, 0x2C, 0x25];
+    bytes.extend_from_slice(&(ptr as u32).to_le_bytes());
+    a.db(&bytes).unwrap();
 }

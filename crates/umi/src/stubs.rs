@@ -34,7 +34,29 @@ pub(crate) fn abs64(addr: u64) -> AsmMemoryOperand {
     qword_ptr(addr)
 }
 
+/// The host's user-mode stack selector (0x2B on Windows x64).
+fn host_ss() -> u16 {
+    let v: u16;
+    // SAFETY: reading a segment register has no side effects.
+    unsafe { core::arch::asm!("mov {0:x}, ss", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// Far-jump into compatibility mode through the m16:32 pointer at `ptr`, reloading SS first.
+///
+/// An interrupt from user mode leaves the kernel running with a null SS; if the kernel then returns
+/// via SYSRET, AMD CPUs load the SS selector but keep its unusable hidden state. 64-bit code never
+/// notices, but compatibility-mode code faults on its first stack access (Linux works around the
+/// same erratum with X86_BUG_SYSRET_SS_ATTRS). Reloading SS refreshes the descriptor cache; it
+/// takes a memory operand, so no guest register is clobbered.
 fn far_jmp_mem(a: &mut CodeAssembler, ptr: u64) {
+    let mut ss_sel = a.create_label();
+    let mut go = a.create_label();
+    a.mov(ss, word_ptr(ss_sel)).unwrap();
+    a.jmp(go).unwrap();
+    a.set_label(&mut ss_sel).unwrap();
+    a.dw(&[host_ss()]).unwrap();
+    a.set_label(&mut go).unwrap();
     // jmp far m16:32: FF /5 with an absolute SIB disp32 operand.
     let mut b = vec![0xFF, 0x2C, 0x25];
     b.extend_from_slice(&(ptr as u32).to_le_bytes());

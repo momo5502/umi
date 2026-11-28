@@ -231,6 +231,12 @@ page's check state. `Engine::write` stays synchronously coherent (it invalidates
   the 64-bit exit (set SegCs = 0x33). Continuing directly from VEH with SegCs = 0x23 resumes in **64-bit**
   mode, so CS is not honored on that path. **Rule:** VEH never resumes compat code directly. It continues
   at a 64-bit trampoline (`jmp far [ctx.far]`), or exits and re-enters through `enter32`.
+- **SS before entering compat mode:** every far jump into compat mode first reloads SS with the
+  host's selector (`mov ss, m16`, no scratch register). After an interrupt the kernel runs with a null
+  SS, and on AMD a SYSRET back to user mode loads the selector without fixing its hidden attributes.
+  64-bit code ignores SS, but the first compat-mode stack access then faults. Linux works around the
+  same erratum (X86_BUG_SYSRET_SS_ATTRS). It showed up as a rare CI-only fault at a 32-bit guest's
+  first `pushfd`.
 - **Guest stack faults (omp probe):** a fault with garbage RSP terminates the process before VEH runs.
   A fault near a guard page works when the enter/exit stubs swap TEB StackBase/StackLimit/DeallocationStack
   to the guest stack bounds. That swap is the plan of record.
