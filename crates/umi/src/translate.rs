@@ -44,6 +44,8 @@ pub enum SiteKind {
     Exit { exit: Exit, resume: u64 },
     /// A far transfer (far jmp/call, retf, iret), emulated by the dispatcher.
     Far { ins: Instruction },
+    /// A segment register load (`mov sreg, r/m`, `pop sreg`), emulated by the dispatcher.
+    SegLoad { ins: Instruction },
     /// Block-entry budget check failed: the block at `pc` needs `n` more instructions than remain.
     /// Nothing of the block has executed.
     Budget { pc: u64, n: usize },
@@ -102,6 +104,9 @@ pub struct Env<'a> {
     pub skip_hook_at: Option<u64>,
     /// Instruction limit for this block (MAX_BLOCK_INSNS, or less for a budget tail).
     pub max_insns: usize,
+    /// Guest selector values (CS included) baked into translated selector reads; any change
+    /// flushes the cache.
+    pub selectors: [u16; 6],
 }
 
 /// Translation policy: what the vCPU wants instrumented. A change flushes the cache.
@@ -410,6 +415,51 @@ impl<'a> Em<'a> {
         Ok(())
     }
 
+    /// `mov r/m, sreg` and `push sreg` with the guest's selector value as a constant.
+    fn sreg_read(&mut self, ins: &Instruction, value: u16) -> Result<(), &'static str> {
+        let pc = ins.ip();
+        let v = i32::from(value);
+        if ins.mnemonic() == Mnemonic::Push {
+            if !matches!(ins.code(), Code::Pushq_FS | Code::Pushq_GS | Code::Pushd_ES | Code::Pushd_CS | Code::Pushd_SS | Code::Pushd_DS | Code::Pushd_FS | Code::Pushd_GS) {
+                return Err("16-bit segment register push");
+            }
+            self.op(pc, 0, |a| a.push(v).unwrap()); // push imm32: 8 bytes in x64, 4 in x86
+            return Ok(());
+        }
+        match ins.op0_kind() {
+            OpKind::Register => {
+                let r = ins.op0_register();
+                let i = match r.size() {
+                    2 => Instruction::with2(Code::Mov_r16_imm16, r, u32::from(value)),
+                    4 => Instruction::with2(Code::Mov_r32_imm32, r, u32::from(value)),
+                    // `mov r64, sreg` zero-extends: write the 32-bit register.
+                    8 => Instruction::with2(Code::Mov_r32_imm32, r.full_register32(), u32::from(value)),
+                    _ => return Err("segment register read size"),
+                }
+                .map_err(|_| "segment register read")?;
+                self.op(pc, 0, |a| a.add_instruction(i).unwrap());
+            }
+            OpKind::Memory => {
+                if matches!(seg_of(ins), Register::FS | Register::GS) {
+                    return Err("segment register store through fs:/gs:");
+                }
+                let m = MemoryOperand::new(
+                    ins.memory_base(),
+                    ins.memory_index(),
+                    ins.memory_index_scale(),
+                    ins.memory_displacement64() as i64,
+                    if ins.memory_base() == Register::RIP { 8 } else if ins.memory_base() == Register::None { self.mode.bitness() / 8 } else { ins.memory_displ_size() },
+                    false,
+                    Register::None,
+                );
+                let i = Instruction::with2(Code::Mov_rm16_imm16, m, u32::from(value)).map_err(|_| "segment register store")?;
+                self.op(pc, 0, |a| a.add_instruction(i).unwrap());
+            }
+            _ => return Err("segment register read operand"),
+        }
+        Ok(())
+    }
+
     /// Like `op`, but a fault also restores GPR `seg` from SPILL_SEG.
     fn op_seg(&mut self, pc: u64, seg: u8, f: impl FnOnce(&mut CodeAssembler)) {
         let before = self.metas.len();
@@ -650,13 +700,14 @@ fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
     if ins.mnemonic() == Xlatb && matches!(seg_of(ins), Register::FS | Register::GS) {
         return Some("xlat with an fs:/gs: override");
     }
-    for i in 0..ins.op_count() {
-        if ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register() {
-            return Some("segment register operand");
-        }
+    let sreg_operand = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register());
+    if sreg_operand && !matches!(ins.mnemonic(), Mov | Push | Pop) {
+        return Some("segment register operand");
     }
     match ins.mnemonic() {
         Rdfsbase | Rdgsbase | Wrfsbase | Wrgsbase | Swapgs | Lfs | Lgs | Lss | Les | Lds => Some("segment base/selector instruction"),
+        // These read the *host's* descriptor tables and system registers.
+        Lar | Lsl | Verr | Verw | Sgdt | Sidt | Sldt | Str | Smsw => Some("descriptor-table / system-register instruction"),
         Xbegin | Xabort | Xend => Some("transactional memory"),
         Enclu | Enclv => Some("SGX"),
         _ => None,
@@ -743,6 +794,26 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         if is_far(&ins) {
             em.site(ip, SiteKind::Far { ins });
             break;
+        }
+        // Segment register moves: reads become constants, loads go to the dispatcher.
+        let sreg = |i: u32| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register();
+        if ins.op_count() >= 1 && (sreg(0) || (ins.op_count() == 2 && sreg(1))) {
+            if sreg(0) && ins.mnemonic() != Mnemonic::Push {
+                em.site(ip, SiteKind::SegLoad { ins });
+                break;
+            }
+            let r = if sreg(0) { ins.op0_register() } else { ins.op1_register() };
+            let value = env.selectors[(r.number()) % 6];
+            if let Err(reason) = em.sreg_read(&ins, value) {
+                em.exit_site(ip, Exit::Unsupported { pc: ip, reason }, ip);
+                break;
+            }
+            ip = next;
+            if next >= page_end || count == env.max_insns {
+                fallthrough = Some(next);
+                break;
+            }
+            continue;
         }
 
         use Mnemonic::*;

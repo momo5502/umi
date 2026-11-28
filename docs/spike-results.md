@@ -184,3 +184,14 @@ Independently built `umi-run` at commit `ea40d0d` in an isolated checkout with `
 | `0f 0b` | default x64 | invalid-opcode fault at the blob entry | 1 |
 
 The captured results and trace order were checked programmatically without rerunning the processes. Temporary raw blobs were removed. This validates the raw-code CLI surface, not executable loading or guest syscall implementations.
+
+## Page-granular mapping and SMC interactions
+
+Independently ran `cargo test -p umi --test m7_mapping --release --locked` against `b62ca8c` in an isolated checkout: **4/4 passed**. Coverage includes independent page permissions within one reservation, zeroed remapping without corrupting neighbours, collision rollback, and cross-reservation write/protect/unmap with final reservation release.
+
+Added `review_smc.rs` against the same implementation and ran `cargo test -p umi --test review_smc --release --locked`: **4/4 passed**:
+
+- Patching a five-byte MOV into XOR plus three NOPs changes instruction boundaries immediately; exact budgets count the newly decoded instructions and do not charge the internal SMC fault.
+- A write into the second source page invalidates an already translated block that crosses the page boundary.
+- GS-relative LOCK XADD on a tracked executable page executes once, preserving the exchanged value, arithmetic flags and exact retirement budget.
+- RW data beside tracked RWX code in one Windows reservation remains writable; changing that data mapping to R produces a precise write fault without changing the stored value.

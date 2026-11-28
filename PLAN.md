@@ -59,7 +59,8 @@ doc is updated with the results.
 - [x] Recovery metadata, fault → `Exit` with `fault_pc` / `resume_pc`.
 - [x] Syscall / int / sysenter / int3 / ud2 exits; opt-in traps for CPUID / RDTSC / RDTSCP / XGETBV (M4).
 - [~] Segment virtualization: fs:/gs: memory operands (incl. moffs forms, indirect branches and far
-      pointers) rewritten against the guest bases (M3). Open: selector operations, fs:/gs: string ops.
+      pointers) rewritten against the guest bases (M3); selector reads/loads virtualized, FS/GS loads exit
+      as `Exit::SegmentLoad` (M9). Open: fs:/gs: string ops.
 - [x] Far transitions 32↔64: far jmp/call (ptr16:32, m16:32, m16:64), retf, iretd/iretq (M2).
 - [~] SMC: writable code pages are host-write-protected; a guest store faults, invalidates (whole-cache
       flush for now), single-steps the store from an untracked translation, and re-arms on the next

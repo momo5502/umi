@@ -201,7 +201,7 @@ fn unsupported_retries_do_not_spend_budget_before_explicit_skip() {
         let mut after = a.create_label();
         a.mov(eax, 7).unwrap();
         a.set_label(&mut unsupported).unwrap();
-        a.mov(ax, ds).unwrap();
+        a.lsl(eax, ecx).unwrap();
         a.set_label(&mut after).unwrap();
         a.mov(eax, 9).unwrap();
         a.syscall().unwrap();

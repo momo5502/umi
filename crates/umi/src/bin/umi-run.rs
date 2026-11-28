@@ -126,7 +126,7 @@ fn main() {
                 println!("exit {e:?}");
                 break 0;
             }
-            Exit::Fault { .. } | Exit::Unsupported { .. } | Exit::Trap { .. } => {
+            Exit::Fault { .. } | Exit::Unsupported { .. } | Exit::Trap { .. } | Exit::SegmentLoad { .. } => {
                 println!("exit {e:?}");
                 break 1;
             }

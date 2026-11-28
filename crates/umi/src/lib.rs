@@ -23,4 +23,4 @@ mod stubs;
 mod translate;
 
 pub use engine::{Engine, Error, HookId, Stats, StopHandle, Vcpu};
-pub use state::{reg, Access, CpuState, Exit, Fault, Mode, Prot, TrapInsn};
+pub use state::{reg, Access, CpuState, Exit, Fault, Mode, Prot, Seg, TrapInsn};

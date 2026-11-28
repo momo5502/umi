@@ -391,7 +391,7 @@ fn engine_write_invalidates_translations() {
 fn unsupported_is_reported_before_executing() {
     let mut g = guest(0x01F0_0000, |a, _| {
         a.mov(eax, 7).unwrap();
-        a.mov(ax, ds).unwrap(); // segment register operands are not virtualized yet
+        a.lsl(eax, ecx).unwrap(); // descriptor-table instructions are not virtualized
     });
     match g.cpu.run() {
         Exit::Unsupported { pc, .. } => assert_eq!(pc, g.code + 5),

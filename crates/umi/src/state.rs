@@ -67,11 +67,26 @@ pub struct CpuState {
     pub rflags: u64,
     pub fs_base: u64,
     pub gs_base: u64,
+    /// Guest-visible data segment selectors, indexed by `Seg` (CS comes from the mode and
+    /// `Vcpu::set_code_selectors`). Reads (`mov r, sreg`, `push sreg`) see these values; loads
+    /// update them (see `Exit::SegmentLoad`). Defaults are Windows x64's.
+    pub sel: [u16; 6],
+}
+
+/// Segment registers, in hardware encoding order (index into `CpuState::sel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Seg {
+    Es = 0,
+    Cs = 1,
+    Ss = 2,
+    Ds = 3,
+    Fs = 4,
+    Gs = 5,
 }
 
 impl Default for CpuState {
     fn default() -> Self {
-        Self { gpr: [0; 16], rip: 0, rflags: 0x202, fs_base: 0, gs_base: 0 }
+        Self { gpr: [0; 16], rip: 0, rflags: 0x202, fs_base: 0, gs_base: 0, sel: [0x2B, 0x33, 0x2B, 0x2B, 0x53, 0x2B] }
     }
 }
 
@@ -133,6 +148,10 @@ pub enum Exit {
     BudgetExhausted,
     /// A `StopHandle` requested a stop; `rip` is the next instruction to execute.
     Stopped,
+    /// The guest loaded FS or GS (`mov fs, ax`, `pop gs`, ...). The selector is already stored
+    /// in `CpuState::sel` and `rip == next`; the embedder sets `fs_base`/`gs_base` from its
+    /// descriptor tables and resumes. (DS/ES/SS loads are flat and don't exit.)
+    SegmentLoad { seg: Seg, selector: u16, pc: u64, next: u64 },
 }
 
 /// Instructions that can be trapped instead of executing natively.
@@ -153,7 +172,8 @@ impl Exit {
             | Exit::Fault { pc, .. }
             | Exit::Unsupported { pc, .. }
             | Exit::Hook { pc }
-            | Exit::Trap { pc, .. } => Some(pc),
+            | Exit::Trap { pc, .. }
+            | Exit::SegmentLoad { pc, .. } => Some(pc),
             Exit::BudgetExhausted | Exit::Stopped => None,
         }
     }

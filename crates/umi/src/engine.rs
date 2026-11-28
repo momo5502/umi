@@ -10,6 +10,7 @@ use crate::host::memory::{self, Bump, LowRegion, MemError, NearRegion};
 use crate::host::space::Space;
 use crate::host::veh;
 use crate::state::*;
+use crate::state::Seg;
 use crate::stubs::{self, Stubs};
 use crate::translate::{self, Block, Env, Policy, Site, SiteKind};
 use iced_x86::code_asm::{CodeAssembler, CodeLabel};
@@ -285,6 +286,8 @@ pub struct Vcpu {
     hooks: BTreeMap<u64, (u64, u64)>,
     next_hook: u64,
     stoppable: bool,
+    /// Selector values the current translations were made with.
+    translated_selectors: [u16; 6],
     pub stats: Stats,
 }
 
@@ -379,6 +382,7 @@ impl Vcpu {
             hooks: BTreeMap::new(),
             next_hook: 1,
             stoppable: false,
+            translated_selectors: [0; 6],
             stats: Stats::default(),
         })
     }
@@ -595,6 +599,7 @@ impl Vcpu {
                 policy: &self.policy,
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
                 max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
+                selectors: self.translated_selectors,
             };
             let host_ip = (self.caches[ci].next + 15) & !15;
             let out = translate::translate(&env, pc, mode, host_ip)?;
@@ -730,6 +735,13 @@ impl Vcpu {
             if self.budget == Some(0) && self.chunk() <= 0 {
                 return Exit::BudgetExhausted;
             }
+            // Selector reads are translation-time constants: retranslate when they change.
+            let mut sel = self.state().sel;
+            sel[1] = self.cs();
+            if sel != self.translated_selectors {
+                self.flush();
+                self.translated_selectors = sel;
+            }
             let pc = self.state().rip;
             let mode = self.mode;
             if let Some(skip) = self.hook_skip.take() {
@@ -798,6 +810,17 @@ impl Vcpu {
                         }
                         return self.deliver(exit);
                     }
+                    SiteKind::SegLoad { ins } => {
+                        self.state_mut().rip = ins.ip();
+                        match self.segment_load(&ins) {
+                            Err(fault) => {
+                                self.refund(1);
+                                return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                            }
+                            Ok(Some(exit)) => return exit,
+                            Ok(None) => {}
+                        }
+                    }
                     SiteKind::Far { ins } => {
                         self.state_mut().rip = ins.ip();
                         if let Err(fault) = self.far_transfer(&ins) {
@@ -846,6 +869,40 @@ impl Vcpu {
                 r => panic!("umi: corrupt exit reason {r:#x}"),
             }
         }
+    }
+
+    /// Emulate `mov sreg, r/m` / `pop sreg`. DS/ES/SS are flat: only the selector changes. FS/GS
+    /// loads return `Exit::SegmentLoad` so the embedder can set the base.
+    fn segment_load(&mut self, ins: &Instruction) -> Result<Option<Exit>, Fault> {
+        let seg = ins.op0_register();
+        let (value, pop_width) = if ins.mnemonic() == Mnemonic::Pop {
+            let w: u64 = if self.mode == Mode::X64 { 8 } else { 4 };
+            let sp = self.state().gpr[reg::RSP];
+            (self.load(sp & self.sp_mask(), 2)? as u16, Some(w))
+        } else {
+            match ins.op1_kind() {
+                OpKind::Register => (self.gpr_value(ins.op1_register()).ok_or(Fault::GeneralProtection)? as u16, None),
+                OpKind::Memory => (self.load(self.effective_address(ins)?, 2)? as u16, None),
+                _ => return Err(Fault::GeneralProtection),
+            }
+        };
+        if let Some(w) = pop_width {
+            let mask = self.sp_mask();
+            let sp = self.state().gpr[reg::RSP];
+            self.state_mut().gpr[reg::RSP] = (sp.wrapping_add(w) & mask) | (sp & !mask);
+        }
+        let (idx, s) = match seg {
+            Register::ES => (0, Seg::Es),
+            Register::SS => (2, Seg::Ss),
+            Register::DS => (3, Seg::Ds),
+            Register::FS => (4, Seg::Fs),
+            Register::GS => (5, Seg::Gs),
+            _ => return Err(Fault::InvalidOpcode),
+        };
+        self.state_mut().sel[idx] = value;
+        let next = ins.next_ip();
+        self.state_mut().rip = next;
+        Ok(matches!(s, Seg::Fs | Seg::Gs).then_some(Exit::SegmentLoad { seg: s, selector: value, pc: ins.ip(), next }))
     }
 
     fn gpr_value(&self, r: Register) -> Option<u64> {
