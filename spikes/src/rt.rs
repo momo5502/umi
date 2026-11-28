@@ -21,7 +21,7 @@ pub struct Context {
     pub fault_addr: u64,   // 0x0A8
     pub xsave_mask: u64,   // 0x0B0
     pub scratch: [u64; 9], // 0x0B8..0x100
-    pub xsave: [u8; 4096], // 0x100, 64-byte aligned
+    pub xsave: [u8; XSAVE_CAPACITY], // 0x100, 64-byte aligned
 }
 
 pub const OFF_GPR: u64 = 0x000;
@@ -39,7 +39,8 @@ pub const OFF_HOST_TEB_STACK: u64 = 0x0D8;
 /// x64 TEB offsets: NtTib.StackBase, NtTib.StackLimit, DeallocationStack. Windows-host specific.
 pub const TEB_STACK_FIELDS: [u64; 3] = [0x08, 0x10, 0x1478];
 pub const OFF_XSAVE: u64 = 0x100;
-pub const XSAVE_CAPACITY: usize = 4096;
+/// Room for the largest XSAVE area of current CPUs (AMX tile data alone is 8 KiB).
+pub const XSAVE_CAPACITY: usize = 16384;
 
 const _: () = assert!(core::mem::offset_of!(Context, rip) == OFF_RIP as usize);
 const _: () = assert!(core::mem::offset_of!(Context, rflags) == OFF_RFLAGS as usize);

@@ -219,3 +219,27 @@ Independent checks found and verified fixes for these boundaries:
 - **Host-dependent FXSAVE FIP.** The GitHub AMD runner exposed that FXSAVE normally leaves the FIP field absent, unlike the local Intel host. `review_fpu_ip.rs` now derives the native result with inline assembly and requires Umi to preserve native zero/untouched fields or translate a stored host FIP to the guest PC. On the local Intel host, the final `f1a48e3` x87 and concurrency regression set passed eight tests; the helper child test was ignored by the outer harness as intended. GitHub Actions run `46144332198` then passed build, release tests, clippy and platform spikes on the AMD runner.
 
 These are targeted regression checks, not proof of race freedom for every concurrent execution pattern.
+
+## Per-page invalidation, publication and memory concurrency
+
+Review of the per-page invalidation implementation found four observable boundaries at `c5b6b04`:
+
+- a host `Engine::write` racing translation could re-protect the page between making it writable and copying, terminating the child with `0xC0000005`;
+- safe `Engine::read` racing `unmap`/`map` could copy after decommit, also terminating the child with `0xC0000005`;
+- overflowing public ranges could panic in debug or wrap in release;
+- a partial REP store could commit changed code on its first destination page, fault on a later read-only page, and return while an idle peer still held the old translation.
+
+The adjacent-mapping review also found that emulated x86 far CALL/RETF stack accesses falsely faulted when a value straddled two separately mapped, contiguous RW pages.
+
+Independently checked published commit `bccdca0` in an isolated worktree with:
+
+```sh
+cargo test -p umi --release --locked \
+  --test review_multivcpu --test review_page_invalidation \
+  --test review_memory_concurrency --test review_mapping_boundaries \
+  --test review_fpu_ip --test review_smc
+```
+
+All 18 active tests passed; three child-only helpers were ignored by the outer harness. Coverage includes direct-link and IBL publication under both guest SMC and host `Engine::write`, simultaneous invalidators, exact source-page indexing, IBL collision recovery, direct-link restoration, deferred invalidation on a partial REP fault exit, safe read/unmap concurrency, checked map/read/write/execute ranges, adjacent-mapping instruction fetch and far CALL/RETF stack accesses, selective x87 FIP remapping, and the earlier SMC interaction cases. The publication test warms the call site before mutation and requires that a stable published generation never executes an older function version.
+
+These are bounded adversarial regressions on one Intel Windows host, not a proof of race freedom or a cross-host performance result.

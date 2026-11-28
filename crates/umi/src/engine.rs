@@ -86,7 +86,7 @@ impl Engine {
     pub fn new() -> Result<Arc<Engine>, Error> {
         let caps = crate::host::detect();
         if !caps.osxsave || caps.xsave_size == 0 || caps.xsave_size as usize > XSAVE_CAPACITY || !caps.xsaveopt {
-            return Err(Error::UnsupportedHost("OS-enabled XSAVE/XSAVEOPT with a <= 4 KiB area is required"));
+            return Err(Error::UnsupportedHost("OS-enabled XSAVE/XSAVEOPT with a <= 16 KiB area is required"));
         }
         match caps.user_shadow_stack {
             Some(false) => {}
@@ -163,9 +163,10 @@ impl Engine {
 
     /// The mappings covering `[addr, addr+len)` as contiguous pieces (`addr`, `len`, mapping), or
     /// None if any byte is unmapped. Accesses may straddle adjacent mappings, like on hardware.
-    fn pieces(maps: &BTreeMap<u64, Mapping>, addr: u64, len: u64) -> Option<Vec<(u64, u64, Mapping)>> {
+    /// Emulated accesses are at most 8 bytes, so at most two pieces: fixed storage, no allocation.
+    fn pieces(maps: &BTreeMap<u64, Mapping>, addr: u64, len: u64) -> Option<Pieces> {
         let end = addr.checked_add(len)?;
-        let mut out = Vec::new();
+        let mut out = Pieces::default();
         let mut a = addr;
         while a < end {
             let (&s, &m) = maps.range(..=a).next_back()?;
@@ -174,7 +175,7 @@ impl Engine {
                 return None;
             }
             let e = end.min(m_end);
-            out.push((a, e - a, m));
+            out.push((a, e - a, m))?;
             a = e;
         }
         Some(out)
@@ -320,16 +321,16 @@ impl Engine {
         let len = data.len() as u64;
         let pieces = Self::pieces(&maps, addr, len).ok_or(Fault::Access { addr, access: Access::Write })?;
         // All-or-nothing: every piece must be writable before any byte is stored.
-        if let Some(&(a, _, _)) = pieces.iter().find(|(_, _, m)| !m.prot.contains(Prot::W)) {
+        if let Some((a, _, _)) = pieces.as_slice().find(|(_, _, m)| !m.prot.contains(Prot::W)) {
             return Err(Fault::Access { addr: a, access: Access::Write });
         }
-        let code = pieces.iter().any(|(_, _, m)| m.prot.contains(Prot::X));
+        let code = pieces.as_slice().any(|(_, _, m)| m.prot.contains(Prot::X));
         {
             // Code-protected pages become host-writable again; hold the locks across the copy so
             // no translator re-protects them in between.
             let mut pages = self.code_pages.lock().unwrap();
             let space = self.space.lock().unwrap();
-            for &(a, n, m) in &pieces {
+            for (a, n, m) in pieces.as_slice() {
                 let mut page = a & !(PAGE - 1);
                 while page < a + n {
                     if pages.remove(&page) {
@@ -356,7 +357,7 @@ impl Engine {
     pub(crate) fn guest_load(&self, addr: u64, out: &mut [u8]) -> Result<(), Fault> {
         let maps = self.maps.read().unwrap();
         let pieces = Self::pieces(&maps, addr, out.len() as u64).ok_or(Fault::Access { addr, access: Access::Read })?;
-        if let Some(&(a, _, _)) = pieces.iter().find(|(_, _, m)| !m.prot.contains(Prot::R)) {
+        if let Some((a, _, _)) = pieces.as_slice().find(|(_, _, m)| !m.prot.contains(Prot::R)) {
             return Err(Fault::Access { addr: a, access: Access::Read });
         }
         // SAFETY: mapped (held `maps`), host-readable memory.
@@ -405,7 +406,7 @@ pub struct Vcpu {
     /// Guest page -> blocks with code on it (for per-page invalidation).
     page_blocks: HashMap<u64, Vec<usize>>,
     /// Block -> link sites patched to jump into it.
-    incoming: HashMap<usize, Vec<usize>>,
+    incoming: HashMap<usize, HashSet<usize>>,
     policy: Policy,
     /// Total instruction budget beyond the current chunk (`None` = unlimited).
     budget: Option<u64>,
@@ -1025,7 +1026,7 @@ impl Vcpu {
         unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
         drop(links);
         if let Some(target) = self.block_id_at_host(target_host) {
-            self.incoming.entry(target).or_default().push(site);
+            self.incoming.entry(target).or_default().insert(site);
         }
         memory::flush_icache(p, 4);
         self.stats.links_patched += 1;
@@ -1660,5 +1661,25 @@ fn forget_pages(pages: &mut HashSet<u64>, lo: u64, hi: u64) {
         }
     } else {
         pages.retain(|&p| p < lo || p >= hi);
+    }
+}
+
+/// Up to four contiguous (addr, len, mapping) pieces of an emulated access.
+#[derive(Default)]
+struct Pieces {
+    items: [(u64, u64, Option<Mapping>); 4],
+    len: usize,
+}
+
+impl Pieces {
+    fn push(&mut self, (a, n, m): (u64, u64, Mapping)) -> Option<()> {
+        let slot = self.items.get_mut(self.len)?;
+        *slot = (a, n, Some(m));
+        self.len += 1;
+        Some(())
+    }
+
+    fn as_slice(&self) -> impl Iterator<Item = (u64, u64, Mapping)> + '_ {
+        self.items[..self.len].iter().map(|&(a, n, m)| (a, n, m.unwrap()))
     }
 }
