@@ -183,10 +183,24 @@ impl Engine {
 
     fn forget_check_pages(&self, addr: u64, size: u64) {
         let end = addr.saturating_add(size);
+        // A remapped or reprotected range starts over: no SMC history carries across.
+        self.smc_hits.lock().unwrap().retain(|&p, _| p < addr || p >= end);
         let mut pages = self.check_pages.lock().unwrap();
         let before = pages.len();
         forget_pages(&mut pages, addr, end);
         self.check_pages_left.fetch_add((before - pages.len()) as u64, Ordering::Relaxed);
+    }
+
+    /// Whether guest memory at `addr` still holds `snapshot` (false if any byte is unmapped or
+    /// unreadable). Compares in place under the mapping lock, no copy.
+    pub(crate) fn source_matches(&self, addr: u64, snapshot: &[u8]) -> bool {
+        let maps = self.maps.read().unwrap();
+        let Some(pieces) = Self::pieces(&maps, addr, snapshot.len() as u64) else { return false };
+        if pieces.as_slice().any(|(_, _, m)| m.prot == Prot::NONE) {
+            return false;
+        }
+        // SAFETY: mapped (held `maps`), host-readable memory.
+        unsafe { core::slice::from_raw_parts(addr as *const u8, snapshot.len()) == snapshot }
     }
 
     /// The mappings covering `[addr, addr+len)` as contiguous pieces (`addr`, `len`, mapping), or
@@ -255,13 +269,17 @@ impl Engine {
     /// the engine's only vCPU. Returns whether the page entered check mode.
     pub(crate) fn note_smc(&self, page: u64) -> bool {
         let _reg = self.registration.lock().unwrap();
+        // Only a single-vCPU engine counts: hits from a multi-vCPU phase never carry over.
+        if self.live_vcpus() != 1 {
+            return false;
+        }
         let hits = {
             let mut h = self.smc_hits.lock().unwrap();
             let n = h.entry(page).or_insert(0);
-            *n += 1;
+            *n = n.saturating_add(1);
             *n
         };
-        if hits < CHECK_MODE_THRESHOLD || self.live_vcpus() != 1 {
+        if hits < CHECK_MODE_THRESHOLD {
             return false;
         }
         self.smc_hits.lock().unwrap().remove(&page);
@@ -271,6 +289,7 @@ impl Engine {
     /// Move every check page back to fault mode and invalidate (and quiesce) their translations.
     /// Called with `registration` held, before a second vCPU can run.
     fn leave_check_mode(&self) {
+        self.smc_hits.lock().unwrap().clear();
         let pages: Vec<u64> = self.check_pages.lock().unwrap().drain().collect();
         for page in pages {
             self.check_pages_left.fetch_add(1, Ordering::Relaxed);
@@ -617,7 +636,12 @@ pub struct Stats {
     /// failures (entry or post-store).
     pub check_pages_entered: u64,
     pub checked_blocks_translated: u64,
-    pub check_failures: u64,
+    /// Check mode: block-entry checks that found changed source (retranslated before running).
+    pub entry_check_mismatches: u64,
+    /// Check mode: post-store checks that found the block's remaining source changed.
+    pub post_store_check_exits: u64,
+    /// Check mode: fault exits from checked blocks whose source had changed (e.g. a partial REP).
+    pub fault_recheck_invalidations: u64,
 }
 
 impl Vcpu {
@@ -1371,14 +1395,22 @@ impl Vcpu {
                             temp = Some(Temp { skip_hook: false, max_insns: left as usize, no_track: false });
                         }
                     }
-                    SiteKind::CheckFail { pc, lo, hi } => {
+                    SiteKind::CheckFail { pc, lo, hi, entry, tail } => {
                         // The block's source changed under it: drop the blocks on those bytes and
                         // continue at `pc` (nothing after the check point has run).
-                        self.stats.check_failures += 1;
                         self.invalidate_local(lo, hi);
                         self.state_mut().rip = pc;
-                        if tf {
-                            return step(self);
+                        if entry {
+                            // Before the budget charge and before any guest instruction: just
+                            // retranslate (no single-step completed).
+                            self.stats.entry_check_mismatches += 1;
+                        } else {
+                            // The store retired; the rest of the charged block didn't run.
+                            self.stats.post_store_check_exits += 1;
+                            self.refund(tail);
+                            if tf {
+                                return step(self);
+                            }
                         }
                     }
                     SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
@@ -1715,13 +1747,10 @@ impl Vcpu {
         // A store from a checked block may have changed source bytes and then faulted (e.g. a
         // partial REP): its post-store check never ran, so compare in place before returning.
         if let Some(b) = self.block_at_host(host_pc) {
-            if !b.snapshot.is_empty() {
+            if !b.snapshot.is_empty() && !self.engine.source_matches(b.guest_pc, &b.snapshot) {
                 let (lo, hi) = (b.guest_pc, b.source_end);
-                let mut now = vec![0u8; b.snapshot.len()];
-                let stale = self.engine.read(lo, &mut now).is_err() || now != b.snapshot;
-                if stale {
-                    self.invalidate_local(lo, hi);
-                }
+                self.stats.fault_recheck_invalidations += 1;
+                self.invalidate_local(lo, hi);
             }
         }
         Ok(self.deliver(Exit::Fault { pc: meta.guest_pc, fault }))

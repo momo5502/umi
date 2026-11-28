@@ -197,7 +197,11 @@ Blocks translated from such a page (or reaching into one) carry a byte snapshot 
   block's bytes are invalidated and execution resumes at the block start.
 - **After every store** (explicit or implicit: push, call, REP, ...) they compare the rest of their
   source, and on a mismatch resume at the next instruction after dropping the block, so a block never
-  runs instructions it has just rewritten.
+  runs instructions it has just rewritten. The unexecuted rest of a counted block is refunded, and
+  under single-step the retired store completes the step (an entry mismatch never does: nothing ran,
+  so it just retranslates). Entry mismatches, post-store exits and fault rechecks are counted apart.
+- SMC hit counts are kept only while the engine has one vCPU, saturate, and are dropped for ranges
+  that are protected or unmapped (and when check mode is left), so history never carries across.
 - **On a fault exit** from a checked block (a store that faulted after partially retiring, e.g. a
   REP), the source is compared again before the fault is delivered.
 

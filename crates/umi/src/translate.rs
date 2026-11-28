@@ -56,7 +56,9 @@ pub enum SiteKind {
     Budget { pc: u64, n: usize },
     /// A check-mode source check failed: the block's guest bytes in `[lo, hi)` changed. Resume at
     /// `pc` (the block start, or the instruction after the store that changed them).
-    CheckFail { pc: u64, lo: u64, hi: u64 },
+    /// `entry`: the block-entry check (no guest instruction ran); otherwise a post-store check, and
+    /// `tail` charged guest instructions of the block did not run (0 for an uncounted block).
+    CheckFail { pc: u64, lo: u64, hi: u64, entry: bool, tail: usize },
     /// Block-entry stop poll saw a stop request. Nothing of the block has executed.
     Stop { pc: u64 },
 }
@@ -191,7 +193,7 @@ struct Em<'a> {
     /// End of the guest bytes decoded for this block (exclusive).
     source_end: u64,
     /// Check-mode source checks: (stub label, resume label, check from, resume pc on failure).
-    checks: Vec<(CodeLabel, CodeLabel, u64, u64)>,
+    checks: Vec<(CodeLabel, CodeLabel, u64, u64, bool)>,
 }
 
 impl<'a> Em<'a> {
@@ -660,7 +662,7 @@ impl<'a> Em<'a> {
             a.set_label(&mut resume).unwrap();
             a.zero_bytes().unwrap();
         });
-        self.checks.push((stub, resume, from, from));
+        self.checks.push((stub, resume, from, from, pc == from));
     }
 
     /// Like `op`, but a fault also restores GPR `seg` from SPILL_SEG.
@@ -1228,7 +1230,11 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     } else {
         Vec::new()
     };
-    for (mut stub, resume, from, fail_pc) in core::mem::take(&mut em.checks) {
+    for (mut stub, resume, from, fail_pc, entry) in core::mem::take(&mut em.checks) {
+        // Guest instructions from `fail_pc` on haven't run (a block's pcs ascend: it never leaves
+        // its page backwards).
+        // (Only a counted block was charged.)
+        let tail = if entry || !counted { 0 } else { guest_pcs.iter().filter(|&&g| g >= fail_pc).count() };
         em.a.set_label(&mut stub).unwrap();
         let fail = em.a.create_label();
         let (lo, hi) = (block_pc, em.source_end);
@@ -1247,7 +1253,7 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
                 a.mov(ecx, sc).unwrap();
             }
         });
-        em.site(fail_pc, SiteKind::CheckFail { pc: fail_pc, lo, hi });
+        em.site(fail_pc, SiteKind::CheckFail { pc: fail_pc, lo, hi, entry, tail });
     }
 
     // Stubs for link sites: the initial target of each patchable link jump.

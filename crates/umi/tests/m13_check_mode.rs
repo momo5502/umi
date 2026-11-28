@@ -66,7 +66,7 @@ fn hot_jit_page_stops_faulting_and_stays_exact() {
     let s = g.cpu.stats;
     assert_eq!(s.check_pages_entered, 1, "{s:?}");
     assert!(s.smc_invalidations < 20, "SMC faults stop once the page is in check mode: {s:?}");
-    assert!(s.check_failures >= 250, "every rewrite is caught by an entry check: {s:?}");
+    assert!(s.entry_check_mismatches >= 250, "every rewrite is caught by an entry check: {s:?}");
 }
 
 #[test]

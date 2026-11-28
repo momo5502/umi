@@ -157,5 +157,5 @@ fn invalidation_is_per_page() {
     assert!(s.blocks_translated < 200 * 3 + 10, "{s:?}");
     // Every rewrite is caught: by an SMC fault, or once the page is in check mode, by a check.
     // (The last rewrite follows the last call, so nothing needs to catch it.)
-    assert!(s.smc_invalidations + s.check_failures >= 199, "{s:?}");
+    assert!(s.smc_invalidations + s.entry_check_mismatches + s.post_store_check_exits >= 199, "{s:?}");
 }
