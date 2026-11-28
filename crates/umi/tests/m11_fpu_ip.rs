@@ -1,5 +1,5 @@
 //! x87 instruction-pointer transparency: state saves report guest PCs, not cache addresses.
-//! Ranges 0x0B20_0000..0x0B3F_0000.
+//! Ranges 0x0B20_0000..0x0B3F_0000 and 0x1_2B40_0000.
 
 use iced_x86::code_asm::*;
 use iced_x86::BlockEncoderOptions;
@@ -126,4 +126,32 @@ fn x86_fnsave_reports_fip_although_it_resets_the_fpu() {
     let mut fip = [0u8; 4];
     e.read(area + 12, &mut fip).unwrap();
     assert_eq!(u32::from_le_bytes(fip), l[0] as u32);
+}
+
+#[test]
+fn a_guest_fip_moved_to_another_vcpu_is_stored_whole() {
+    // Code above 4 GiB: a 32-bit view of FIP would lose the address.
+    let base = 0x1_2B40_0000;
+    let area = base + 0x1_0000;
+    let (e, mut first, l) = guest(base, 64, |a| {
+        let mut fl = a.create_label();
+        a.set_label(&mut fl).unwrap();
+        a.fld1().unwrap();
+        a.syscall().unwrap();
+        a.mov(rbx, area).unwrap();
+        a.fxsave64(ptr(rbx)).unwrap();
+        a.syscall().unwrap();
+        vec![fl]
+    });
+    assert!(matches!(first.run(), Exit::Syscall { .. }));
+    first.normalize_fip();
+    let state = *first.state();
+    let mut second = Vcpu::new(&e).unwrap();
+    let saved = first.xsave_area().to_vec();
+    second.xsave_area().copy_from_slice(&saved);
+    *second.state_mut() = state;
+    assert!(matches!(second.run(), Exit::Syscall { .. }));
+    let mut fip = [0u8; 8];
+    e.read(area + 8, &mut fip).unwrap();
+    assert_eq!(u64::from_le_bytes(fip), expected_fxsave_fip(l[0]));
 }

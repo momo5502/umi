@@ -1708,6 +1708,12 @@ impl Vcpu {
         if let Some(g) = resolve(fx) {
             return Some(g);
         }
+        // A FIP outside our caches is a guest address already (state moved in from another vCPU or
+        // restored by the embedder): report it whole. The fixup's own FLDENV kept only its low half.
+        let n = c.cache_count as usize;
+        if fx != 0 && !c.cache_ranges[..n].iter().any(|&[lo, hi]| fx >= lo && fx < hi) {
+            return Some(fx);
+        }
         if fx_only {
             return None;
         }
