@@ -173,11 +173,20 @@ pub fn run() -> bool {
         let r = call_enter32(&stubs, ctx, blk as u32);
         SKIP_UD2_AT.store(0, Ordering::Release);
         let pass = r == 3 && ctx.gpr[0] as u32 == 1 && ctx.gpr[3] as u32 == 0x7777_7777 && ctx.gpr[4] as u32 == stack as u32;
-        let res = report(
-            name,
-            pass,
-            format!("reason={r:#x} eax={} ebx_ok={} CS at ud2={:#x}", ctx.gpr[0] as u32, ctx.gpr[3] as u32 == 0x7777_7777, UD2_CS.load(Ordering::Acquire)),
+        let detail = format!(
+            "reason={r:#x} eax={} ebx_ok={} CS at ud2={:#x} CS at follow-up fault={:#x}",
+            ctx.gpr[0] as u32,
+            ctx.gpr[3] as u32 == 0x7777_7777,
+            UD2_CS.load(Ordering::Acquire),
+            SEEN_CS.load(Ordering::Acquire)
         );
+        let res = if t == 0 {
+            // Direct continue is not used by the design; report it without failing the run.
+            println!("  {name:<30} {}  {detail}", if pass { "WORKS" } else { "UNSUPPORTED" });
+            true
+        } else {
+            report(name, pass, detail)
+        };
         // c) is informational (not required by the design); c') is the gate.
         if t != 0 {
             ok &= res;

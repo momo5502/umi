@@ -33,9 +33,9 @@ in `spikes/` plus a short result note in `docs/spike-results.md`.
       loads; fall back to the TLS slot. Measure the cost of each context-access form.
 - [ ] S5: IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
       table, straight-line ALU. Compare against native and QBDI.
-- [ ] S2b: S2 coverage gaps: YMM upper halves, x87 state and MXCSR across VEH/NtContinue, repaired-fault
+- [x] S2b: S2 coverage gaps: YMM upper halves, x87 state and MXCSR across VEH/NtContinue, repaired-fault
       retry, explicit host nonvolatile-register canaries for S1/S2.
-- [ ] S2c: integrate TEB stack-bounds swap (StackBase/StackLimit/DeallocationStack) into enter/exit.
+- [x] S2c: integrate TEB stack-bounds swap (StackBase/StackLimit/DeallocationStack) into enter/exit.
 - [ ] S6: `VirtualAlloc2` placeholder reservation: atomic fixed map, collision failure, low-4 GiB pool.
 
 Exit criterion: every gate is either confirmed, or its fallback is **demonstrated on the gate's

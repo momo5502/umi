@@ -32,6 +32,12 @@ pub const OFF_REASON: u64 = 0x098;
 pub const OFF_XSAVE_MASK: u64 = 0x0B0;
 /// scratch[0]: m16:32 far pointer used by `enter32`.
 pub const OFF_FAR: u64 = 0x0B8;
+/// scratch[1..4]: guest StackBase / StackLimit / DeallocationStack installed into the host TEB while
+/// guest code runs. scratch[4..7]: the host values saved by `enter`.
+pub const OFF_GUEST_TEB_STACK: u64 = 0x0C0;
+pub const OFF_HOST_TEB_STACK: u64 = 0x0D8;
+/// x64 TEB offsets: NtTib.StackBase, NtTib.StackLimit, DeallocationStack. Windows-host specific.
+pub const TEB_STACK_FIELDS: [u64; 3] = [0x08, 0x10, 0x1478];
 pub const OFF_XSAVE: u64 = 0x100;
 pub const XSAVE_CAPACITY: usize = 4096;
 
@@ -124,6 +130,12 @@ const XMM_AREA: i32 = 10 * 16 + 16;
 const XMM_NV: [AsmRegisterXmm; 10] = [xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15];
 
 pub fn build_stubs(mem: &mut LowMem, ctx: u64, use_xsave: bool) -> Stubs {
+    build_stubs_opts(mem, ctx, use_xsave, false)
+}
+
+/// `teb_swap`: while guest code runs, the host TEB's stack bounds describe the guest stack, so the
+/// kernel's stack growth and guard handling work for guest-stack faults (omp-agent probe, S2c).
+pub fn build_stubs_opts(mem: &mut LowMem, ctx: u64, use_xsave: bool, teb_swap: bool) -> Stubs {
     let caps = umi::host::detect();
     // Spike prerequisites; the engine must turn these into explicit init errors.
     assert!(caps.xsave_size as usize <= XSAVE_CAPACITY, "XSAVE area larger than the spike's fixed buffer");
@@ -146,6 +158,15 @@ pub fn build_stubs(mem: &mut LowMem, ctx: u64, use_xsave: bool) -> Stubs {
         a.stmxcsr(dword_ptr(rsp + 160)).unwrap();
         a.fnstcw(word_ptr(rsp + 164)).unwrap();
         a.mov(c(OFF_HOST_RSP), rsp).unwrap();
+        if teb_swap {
+            for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
+                let i = i as u64 * 8;
+                a.mov(rax, qword_ptr(f).gs()).unwrap();
+                a.mov(c(OFF_HOST_TEB_STACK + i), rax).unwrap();
+                a.mov(rax, c(OFF_GUEST_TEB_STACK + i)).unwrap();
+                a.mov(qword_ptr(f).gs(), rax).unwrap();
+            }
+        }
         if use_xsave {
             a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
             a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
@@ -191,6 +212,12 @@ pub fn build_stubs(mem: &mut LowMem, ctx: u64, use_xsave: bool) -> Stubs {
         a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
         a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
         a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+    }
+    if teb_swap {
+        for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
+            a.mov(rax, c(OFF_HOST_TEB_STACK + i as u64 * 8)).unwrap();
+            a.mov(qword_ptr(f).gs(), rax).unwrap();
+        }
     }
     a.ldmxcsr(dword_ptr(rsp + 160)).unwrap();
     a.fldcw(word_ptr(rsp + 164)).unwrap();

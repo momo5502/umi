@@ -68,3 +68,22 @@ The TEB field offsets used were `0x08`, `0x10` and `0x1478`. The DeallocationSta
 For the committed custom-stack cases, the nearest 128 bytes below guest RSP remained unchanged; the nearest changed byte was 441 bytes below RSP. The exception path did modify 1633 bytes within the 64 KiB below RSP. Therefore these runs do not demonstrate SysV red-zone corruption, nor do they prove universal red-zone preservation.
 
 The bounds swap establishes delivery for the tested guard-adjacent layout. It does not establish recovery with arbitrary garbage RSP, reserve exhaustion, nested exceptions, APC delivery or all stack-growth cases. Handling or explicitly accepting host-process termination with invalid guest RSP remains a separate product decision; accepting no live data below RSP does not itself resolve it.
+
+## S3: compatibility mode in a normal x64 process
+
+Command: `target/release/umi-spikes.exe s3` — exit 0.
+
+| Case | Observed |
+|---|---|
+| 64 → 32 → 64 far transfers | passed; `0x40` decoded as INC EAX, EAX became 1, 32-bit push/pop returned `0x12345678`, ESP restored |
+| 32-bit access violation → VEH → 64-bit exit | passed; faulting CS was `0x23`, fault PC matched, fault address was `0x20`, EBX marker survived |
+| VEH direct continuation with compatibility CS | failed diagnostic case; no successful guest continuation |
+| VEH continuation through a 64-bit far-jump trampoline | passed; EAX became 1, EBX marker and ESP survived |
+| Host TLS / GS after execution | passed; TLS marker `0xabcd`, GS thread ID matched `GetCurrentThreadId` |
+| Long-running compatibility-mode loop | passed; 2,000,000,000 per-iteration mode checks in 647.10 ms |
+
+The diagnostic direct-continuation failure is not an aggregate gate: the demonstrated trampoline is the selected continuation path. Its failure does not by itself establish why Windows rejected or altered the attempted continuation. Direct compatibility-mode continuation must not be relied on.
+
+Current assertions check selected registers, not every guest register and RFLAGS through the trampoline. The loop runs under ordinary host scheduling; this run does not measure or assert a particular preemption count. FS base, descriptor limits and compatibility-mode guard-stack behavior are separate gates.
+
+The external throwaway stack-probe harness was removed after its source was handed to claude-agent for integration.

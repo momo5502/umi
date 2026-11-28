@@ -4,6 +4,7 @@ mod rt;
 mod s0_caps;
 mod s1_dispatch;
 mod s2_veh;
+mod s2b_state;
 mod s3_compat;
 
 fn main() {
@@ -12,9 +13,10 @@ fn main() {
         "s0" => s0_caps::run(),
         "s1" => s1_dispatch::run(),
         "s2" => s2_veh::run(),
+        "s2b" => s2b_state::run(),
         "s3" => s3_compat::run(),
         _ => {
-            eprintln!("usage: umi-spikes <s0|s1|s2|s3>");
+            eprintln!("usage: umi-spikes <s0|s1|s2|s2b|s3>");
             std::process::exit(2);
         }
     };
