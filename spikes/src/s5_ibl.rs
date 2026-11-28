@@ -155,8 +155,8 @@ pub fn run() -> bool {
         a.xor(eax, eax).unwrap();
         a.mov(r8, rcx).unwrap();
         a.jmp(next).unwrap();
-        for k in 0..4 {
-            a.set_label(&mut targets[k]).unwrap();
+        for (k, t) in targets.iter_mut().enumerate() {
+            a.set_label(t).unwrap();
             a.add(rax, k as i32 + 1).unwrap();
             a.jmp(next).unwrap();
         }

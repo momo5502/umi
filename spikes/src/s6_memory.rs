@@ -91,10 +91,13 @@ pub fn run() -> bool {
             r && foreign == 0 && c2 == sub,
             format!("released={r} foreign={foreign:#x} recommit={c2:#x}"),
         );
-        VirtualFree(sub as *mut _, 0, MEM_RELEASE);
-        // Coalesce the remaining placeholders and free everything.
-        VirtualFree(base as *mut _, SZ, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
-        VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        // Cleanup: turn the committed sub-range back into a placeholder, coalesce all three
+        // placeholders into one, then release it. Checked so a leak can't skew the map in step 5.
+        let back = VirtualFree(sub as *mut _, 0x10_0000, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER_FREE) != 0;
+        let merged = VirtualFree(base as *mut _, SZ, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0;
+        let freed = VirtualFree(base as *mut _, 0, MEM_RELEASE) != 0;
+        let gone = region(base).State == MEM_FREE && region(base + SZ as u64 - 0x1000).State == MEM_FREE;
+        ok &= report("4b) cleanup releases the whole claim", back && merged && freed && gone, format!("to-placeholder={back} coalesce={merged} release={freed} free={gone}"));
 
         // 5. Low-4 GiB map and the largest placeholder below 4 GiB.
         let mut addr = 0x1_0000u64;

@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - name: Clippy
+        run: cargo clippy --workspace --release --locked -- -D warnings
+      - name: P0 platform spikes
+        # Spikes probe host behavior. A failure on a different runner CPU/OS is a finding, not
+        # necessarily a regression, so it doesn't block the build yet.
+        continue-on-error: true
+        run: target/release/umi-spikes.exe all

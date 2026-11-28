@@ -123,7 +123,6 @@ pub fn fs_stability() {
         }
     }
     // Same, but sleeping to force a context switch.
-    let seen: u64;
     let mut a = CodeAssembler::new(64).unwrap();
     a.rdfsbase(r9).unwrap();
     a.wrfsbase(rcx).unwrap();
@@ -138,7 +137,7 @@ pub fn fs_stability() {
     let mut orig = 0u64;
     set(0x1000_0000, &mut orig);
     unsafe { windows_sys::Win32::System::Threading::Sleep(50) };
-    seen = get_restore(orig);
+    let seen = get_restore(orig);
     println!("  after Sleep(50): fs base {seen:#x} (expected 0x10000000)");
 }
 
@@ -148,16 +147,13 @@ pub fn run() -> bool {
         return true;
     }
     let caps = umi::host::detect();
-    if !caps.os_fsgsbase {
-        println!("  C1 skipped: OS does not report FSGSBASE");
-        return false;
-    }
     let mut ok = true;
-    let host_fs = host_fsbase();
+    // rdfsbase faults with #UD when the OS hasn't enabled FSGSBASE.
+    let host_fs = if caps.os_fsgsbase { host_fsbase() } else { 0 };
     println!("  host FS base before: {host_fs:#x}");
 
     // ---- C1 gate: is a user-written FS base preserved across a context switch? ----
-    let c1_stable = {
+    let c1_stable = caps.os_fsgsbase && {
         let mut mem = LowMem::new(1 << 16);
         let mut a = CodeAssembler::new(64).unwrap();
         a.rdfsbase(rax).unwrap();
@@ -346,6 +342,8 @@ pub fn run() -> bool {
         }
         unsafe { TlsFree(i) };
     }
-    ok &= report("d) host FS base unchanged at end", host_fsbase() == host_fs, format!("{:#x}", host_fsbase()));
+    if caps.os_fsgsbase {
+        ok &= report("d) host FS base unchanged at end", host_fsbase() == host_fs, format!("{:#x}", host_fsbase()));
+    }
     ok
 }

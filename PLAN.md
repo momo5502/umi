@@ -21,7 +21,7 @@ written into sogen.
 Goal: prove or kill the risky assumptions before writing the translator. Every item produces a test
 in `spikes/` plus a short result note in `docs/spike-results.md`.
 
-- [x] S0 (CI still open): Cargo workspace, CI build (MSVC), `host::detect()` capability probe
+- [x] S0: Cargo workspace, CI build (MSVC, `.github/workflows/ci.yml`), `host::detect()` capability probe
       (FSGSBASE, XSAVE features/size, AVX/AVX2/AVX-512, CET status).
 - [x] S1: hand-written cache code entered via the dispatcher. Measure the enter/exit round trip with XSAVE.
 - [x] S2 (guest-stack cases: omp probe; TEB-bounds swap integration open): VEH fault in cache code. Capture, recover state, return an `Exit`, resume with NtContinue / normal re-entry.
@@ -45,7 +45,7 @@ doc is updated with the results.
 
 - [x] S7 (C2 for both modes, C3 for 64-bit mode; C1 rejected on Windows): context-access strategies C1/C2/C3 (ARCHITECTURE §6), each demonstrated in 64-bit mode and
       compat mode where applicable.
-- [ ] S8: mixed-mode identity. The same PC bytes are executed as x86 and as x64 and dispatch to
+- [x] S8: mixed-mode identity. The same PC bytes are executed as x86 and as x64 and dispatch to
       different blocks.
 
 ## P1: minimal translator

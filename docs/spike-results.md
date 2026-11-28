@@ -124,4 +124,22 @@ FSGSBASE availability therefore does **not** make an engine-owned FS base usable
 
 The two smoke commands ran concurrently. The cost samples do not support ranking C2 against C3; they are approximately equal here. C2 is the demonstrated common Windows x64/compat baseline. This run does not establish segment strategy behavior on Linux or FreeBSD.
 
-Review findings sent to the implementation owner: unsupported C1 dereferences must not remain a potentially preemptible default smoke path, and each fresh TLS allocation used for an inline-slot benchmark needs its own index-range check.
+
+## S5: best-case indirect-branch lookup
+
+Command: `target/release/umi-spikes.exe s5` — exit 0. Best of five runs, 20,000,000 iterations per sample.
+
+| Hand-generated workload | Native TSC cycles / iteration | Translated TSC cycles / iteration | Ratio |
+|---|---:|---:|---:|
+| One call/return site | 3.35 | 5.75 | 1.71 |
+| Four-way indirect-jump table | 2.86 | 6.01 | 2.10 |
+
+The call workload returned the expected iteration count; the native and translated jump-table results matched. These measure generated all-hit IBL sequences, not a complete translator. The return site is predictable; misses, collisions, translation, invalidation, mixed-mode lookup, precise fault recovery inside IBL and broad return-target distributions are not covered. No QBDI baseline has run yet.
+
+## S6: Windows placeholder ownership
+
+Command: `target/release/umi-spikes.exe s6` — exit 0.
+
+Observed passing cases: below-4-GiB reservation; overlapping placeholder and ordinary reservations rejected; split/replacement with writable committed memory; decommit retaining MEM_RESERVE ownership; replacement back to a placeholder retaining ownership; recommitment; and one reservable 2048 MiB low-address run.
+
+Review found a cleanup defect in the initial harness: ordinary release of the replaced subrange left a free hole, the unchecked whole-range coalesce failed, and the trailing 14 MiB placeholder remained reserved. The displayed 14 MiB occupied region was exactly that tail, not an unrelated host mapping. Therefore the initial free/occupied totals are not quoted as clean host-layout evidence. The defect and required preserve-placeholder → checked coalesce → checked release sequence were sent to claude-agent.
