@@ -79,7 +79,9 @@ doc is updated with the results.
 - P2: traces, return predictor, multi-vCPU, memory and basic-block hooks, an instrumentation API.
   Done so far: IBL target check moved into a per-block prologue (2 scratch registers, one table jump);
   virtual TF with `Exit::SingleStep` (popf/pushf/iret emulated, single-step translation mode); x87 FIP
-  fixup for fnstenv/fnsave/fxsave*/xsave* (guest PC instead of the cache address).
+  fixup for fnstenv/fnsave/fxsave*/xsave* (guest PC instead of the cache address), incl. remapping the
+  saved FIP before every flush; single-stepped REP one iteration per step; multi-vCPU coherence (code
+  changes suspend the other vCPUs, unlink their direct links and reset their IBL tables).
 - P3: Linux host, then FreeBSD/PS5.
 
 ## Open items

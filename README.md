@@ -6,9 +6,9 @@ The design combines a DynamoRIO-style execution model with an embeddable Rust CP
 
 ## Status
 
-The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, exact budgets, async stop and single-vCPU self-modifying code are implemented.
+The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, virtual TF single-stepping, exact budgets, async stop and single-vCPU self-modifying code are implemented.
 
-Descriptor-table queries, segment-base instructions, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. Virtual single-stepping and x87 instruction-pointer fixups are not implemented yet. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
+Descriptor-table queries, segment-base instructions, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. Instruction-pointer transparency for x87 state saves still has an open cache-flush bug. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
 
 Windows x64 is the first host target. Linux and FreeBSD are planned. Umi is a pure Rust library using iced-x86. Future C/C++ bindings belong in sogen's integration layer, not this repository.
 
@@ -79,6 +79,8 @@ assert_eq!(cpu.state().gpr[reg::RAX], 42);
 For x86 guest code, select `cpu.set_mode(umi::Mode::X86)` and use 32-bit instruction encodings. Guest x86 code and stacks must be below 4 GiB. `set_code_selectors(x86, x64)` configures which guest selectors designate each mode for emulated far transfers.
 
 MOV/PUSH/POP segment-register operations use guest selectors in `CpuState::sel`, indexed by `umi::Seg`; CS comes from the current mode and configured code selectors. DS/ES/SS loads are flat selector updates. FS/GS loads return `Exit::SegmentLoad` after storing the selector and advancing RIP; the embedder resolves and sets `fs_base` or `gs_base` before resuming.
+
+Setting TF in `rflags` requests `Exit::SingleStep { pc, next }` after completed guest instructions, including each REP iteration. While repetition continues, `next == pc`. Syscalls and other explicit execution exits retain their own exit variants.
 
 ## Execution contract
 

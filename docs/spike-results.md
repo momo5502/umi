@@ -195,3 +195,15 @@ Added `review_smc.rs` against the same implementation and ran `cargo test -p umi
 - A write into the second source page invalidates an already translated block that crosses the page boundary.
 - GS-relative LOCK XADD on a tracked executable page executes once, preserving the exchanged value, arithmetic flags and exact retirement budget.
 - RW data beside tracked RWX code in one Windows reservation remains writable; changing that data mapping to R produces a precise write fault without changing the stored value.
+
+## Native trap-flag behavior across REP
+
+A standalone Rust child process executed generated native x64 code under a Windows VEH. For `REP MOVSB` copying three bytes, sustained TF rearming produced these post-instruction states:
+
+| Resume RIP | RCX |
+|---|---:|
+| REP instruction | 2 |
+| REP instruction | 1 |
+| Following instruction | 0 |
+
+The copied bytes matched the source. The later POPF that cleared TF still produced one final single-step exception. Windows cleared TF in every delivered `CONTEXT`, so the VEH explicitly rearmed it until that clearing POPF; the first two partial-REP contexts also had RF set. This is native architectural evidence, not a benchmark or an independent rerun of Umi's REP tests.

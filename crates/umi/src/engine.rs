@@ -70,6 +70,8 @@ pub struct Engine {
     code_pages: Mutex<HashSet<u64>>,
     /// Host reservations backing guest mappings. Lock order: `maps`, then `space`.
     space: Mutex<Space>,
+    /// Every vCPU of this engine, for cross-vCPU invalidation.
+    vcpus: Mutex<Vec<std::sync::Weak<VcpuShared>>>,
     /// Treat host-executable memory outside guest mappings as executable guest code.
     host_code: std::sync::atomic::AtomicBool,
     caps: crate::host::HostCaps,
@@ -87,7 +89,7 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), host_code: Default::default(), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), space: Mutex::new(Space::default()), vcpus: Mutex::new(Vec::new()), host_code: Default::default(), caps }))
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
@@ -121,6 +123,8 @@ impl Engine {
         self.space.lock().unwrap().protect(addr, m.size, prot)?;
         m.prot = prot;
         self.code_gen.fetch_add(1, Ordering::Release);
+        drop(maps);
+        self.invalidate_vcpus(None);
         Ok(())
     }
 
@@ -130,6 +134,8 @@ impl Engine {
         self.forget_code_pages(addr, m.size);
         self.space.lock().unwrap().unmap(addr, m.size);
         self.code_gen.fetch_add(1, Ordering::Release);
+        drop(maps);
+        self.invalidate_vcpus(None);
         Ok(())
     }
 
@@ -210,8 +216,24 @@ impl Engine {
         self.forget_code_pages(page_lo, page_hi - page_lo);
         if m.prot.contains(Prot::X) {
             self.code_gen.fetch_add(1, Ordering::Release);
+            self.invalidate_vcpus(None);
         }
         Ok(())
+    }
+
+    /// Make every running vCPU (except `except`) drop out of its translated code at its next block
+    /// boundary, so it notices `code_gen` and flushes. Each one is suspended while its direct links
+    /// are restored to their dispatcher stubs and its IBL tables reset; the suspension orders the
+    /// patch against its instruction fetches. A vCPU's own cache memory is only ever freed by
+    /// itself, so code it is still running stays valid.
+    pub(crate) fn invalidate_vcpus(&self, except: Option<*const VcpuShared>) {
+        let list: Vec<_> = self.vcpus.lock().unwrap().iter().filter_map(|w| w.upgrade()).collect();
+        for v in list {
+            if Some(Arc::as_ptr(&v)) == except {
+                continue;
+            }
+            v.unlink_all();
+        }
     }
 
     /// Store to guest memory as the guest would: requires write permission. Invalidates
@@ -266,12 +288,11 @@ const NEAR_REGION_SIZE: usize = 64 << 20;
 /// A virtual CPU. Not `Send` across a `run`: a vCPU runs on the thread that calls `run`.
 pub struct Vcpu {
     engine: Arc<Engine>,
+    shared: Arc<VcpuShared>,
     region: Arc<LowRegion>,
     ctx: *mut Context,
     stubs: Stubs,
     ibl: [u64; 2],
-    /// IBL miss stubs per mode; empty table entries point here.
-    ibl_miss: [u64; 2],
     /// Code caches: [0] is in the low region (all x86 code, and x64 code within reach), the rest
     /// are near-guest regions for far x64 code.
     caches: Vec<Bump>,
@@ -323,6 +344,55 @@ pub struct StopHandle {
 unsafe impl Send for StopHandle {}
 unsafe impl Sync for StopHandle {}
 
+/// The part of a vCPU other threads may touch (for invalidation).
+pub(crate) struct VcpuShared {
+    /// Patched link jumps: (rel32 address, original rel32 pointing at the dispatcher stub).
+    links: Mutex<Vec<(u64, i32)>>,
+    /// The host thread inside `run`, if any (a real handle, owned).
+    thread: Mutex<Option<windows_sys::Win32::Foundation::HANDLE>>,
+    ibl: [u64; 2],
+    ibl_miss: [u64; 2],
+}
+
+// SAFETY: the raw handle and addresses are only used under the mutexes / for atomic-free patching
+// of memory owned by the vCPU's region, which outlives this struct's users (`Vcpu` holds an Arc).
+unsafe impl Send for VcpuShared {}
+unsafe impl Sync for VcpuShared {}
+
+impl VcpuShared {
+    fn reset_ibl(&self) {
+        for m in 0..2 {
+            let t = self.ibl[m] as *mut u64;
+            for i in 0..IBL_ENTRIES as usize {
+                // SAFETY: the table lies in the vCPU's low region.
+                unsafe { core::ptr::write_volatile(t.add(i), self.ibl_miss[m]) };
+            }
+        }
+    }
+
+    /// Undo all direct links and reset the IBL tables; suspends the vCPU's thread meanwhile.
+    fn unlink_all(&self) {
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+        // Holding `links` keeps the vCPU from patching concurrently; holding `thread` keeps it
+        // from leaving/entering `run` (it takes this lock around run).
+        let mut links = self.links.lock().unwrap();
+        let thread = self.thread.lock().unwrap();
+        let suspended = match *thread {
+            Some(h) => (unsafe { SuspendThread(h) }) != u32::MAX,
+            None => false,
+        };
+        for &(p, rel) in links.iter() {
+            // SAFETY: a link rel32 inside the vCPU's cache; its thread is suspended or not in run.
+            unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
+        }
+        links.clear();
+        self.reset_ibl();
+        if suspended {
+            unsafe { ResumeThread(thread.unwrap()) };
+        }
+    }
+}
+
 impl StopHandle {
     pub fn stop(&self) {
         let _ = &self.region;
@@ -373,13 +443,15 @@ impl Vcpu {
         c.cache_count = 1;
         c.exit_from_handler = stubs.exit_from_handler;
         c.exit_ptr = stubs.exit;
+        let shared = Arc::new(VcpuShared { links: Mutex::new(Vec::new()), thread: Mutex::new(None), ibl, ibl_miss: miss });
+        engine.vcpus.lock().unwrap().push(Arc::downgrade(&shared));
         let mut vcpu = Vcpu {
             engine: engine.clone(),
+            shared,
             region: Arc::new(region),
             ctx,
             stubs,
             ibl,
-            ibl_miss: miss,
             caches: vec![Bump::new(cache_lo, base + REGION_SIZE as u64)],
             near: Vec::new(),
             blocks: Vec::new(),
@@ -548,17 +620,30 @@ impl Vcpu {
     }
 
     fn reset_ibl(&mut self) {
-        for mode in [Mode::X64, Mode::X86] {
-            let t = self.ibl[mode as usize] as *mut u64;
-            for i in 0..IBL_ENTRIES as usize {
-                // SAFETY: the table lies in our low region.
-                unsafe { *t.add(i) = self.ibl_miss[mode as usize] };
-            }
+        self.shared.reset_ibl();
+        self.shared.links.lock().unwrap().clear();
+    }
+
+    /// The x87 FIP in the saved guest state may point into code about to be dropped: map it back
+    /// to the guest PC first (XRSTOR then reloads the guest address, and guest state saves report
+    /// it unchanged).
+    fn fix_saved_fip(&mut self) {
+        let x = &self.ctx().xsave.0;
+        if x[512] & 1 == 0 {
+            return; // x87 state in its init configuration
         }
+        let fip = u64::from_le_bytes(x[8..16].try_into().unwrap());
+        let n = self.ctx().cache_count as usize;
+        if !self.ctx().cache_ranges[..n].iter().any(|&[lo, hi]| fip >= lo && fip < hi) {
+            return;
+        }
+        let guest = self.block_at_host(fip).and_then(|b| b.meta_at(fip)).map_or(0, |m| m.guest_pc);
+        self.ctx_mut().xsave.0[8..16].copy_from_slice(&guest.to_le_bytes());
     }
 
     /// Drop every translation.
     pub fn flush(&mut self) {
+        self.fix_saved_fip();
         self.blocks.clear();
         self.by_guest.clear();
         self.by_host.clear();
@@ -690,15 +775,22 @@ impl Vcpu {
         let Ok(rel) = i32::try_from(target_host as i64 - (p as i64 + 4)) else {
             return; // a different cache region out of rel32 reach: keep going through the dispatcher
         };
-        // SAFETY: `p` is the rel32 field of a link jump inside our cache. A 4-byte aligned store
-        // isn't guaranteed here; single-vCPU M1 only patches while no guest code runs.
+        // Our own thread is in the dispatcher, so nothing executes this jump right now. Record the
+        // original (stub) displacement so other threads can unlink it again.
+        let mut links = self.shared.links.lock().unwrap();
+        // SAFETY: `p` is the rel32 field of a link jump inside our cache.
+        let original = unsafe { core::ptr::read_unaligned(p as *const i32) };
+        links.push((p, original));
         unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
+        drop(links);
         memory::flush_icache(p, 4);
         self.stats.links_patched += 1;
     }
 
     /// Run until the guest needs the embedder.
     pub fn run(&mut self) -> Exit {
+        let shared = self.shared.clone();
+        let _thread = ThreadRegistration::new(&shared);
         let exit = self.run_inner();
         // Unspent budget of the current chunk goes back to the total.
         let chunk = self.chunk();
@@ -1194,6 +1286,7 @@ impl Vcpu {
         };
         if let Fault::Access { addr, access: Access::Write } = fault {
             if self.engine.smc_fault(addr) {
+                self.engine.invalidate_vcpus(Some(Arc::as_ptr(&self.shared)));
                 self.state_mut().rip = meta.guest_pc;
                 return Err(());
             }
@@ -1216,5 +1309,28 @@ impl Drop for Vcpu {
     fn drop(&mut self) {
         // `region` frees the context, cache and stubs.
         let _ = &self.region;
+    }
+}
+
+/// Publishes the current thread as the vCPU's runner for the duration of `run`.
+struct ThreadRegistration<'a>(&'a VcpuShared);
+
+impl<'a> ThreadRegistration<'a> {
+    fn new(shared: &'a VcpuShared) -> Self {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+        let mut h: windows_sys::Win32::Foundation::HANDLE = core::ptr::null_mut();
+        // SAFETY: duplicating the pseudo handle of the current thread into a real one.
+        let ok = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, DUPLICATE_SAME_ACCESS) };
+        *shared.thread.lock().unwrap() = (ok != 0).then_some(h);
+        ThreadRegistration(shared)
+    }
+}
+
+impl Drop for ThreadRegistration<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.thread.lock().unwrap().take() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+        }
     }
 }

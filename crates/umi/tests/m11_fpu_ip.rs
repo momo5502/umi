@@ -59,3 +59,25 @@ fn fxsave64_reports_the_guest_fip() {
     e.read(area + 8, &mut fip).unwrap();
     assert_eq!(u64::from_le_bytes(fip), l[0]);
 }
+
+#[test]
+fn saved_fip_survives_a_cache_flush() {
+    let base = 0x0B38_0000;
+    let area = base + 0x1_0000;
+    let (e, mut cpu, l) = guest(base, 64, |a| {
+        let mut fl = a.create_label();
+        a.set_label(&mut fl).unwrap();
+        a.fld1().unwrap();
+        a.syscall().unwrap();
+        a.mov(rbx, area).unwrap();
+        a.fxsave64(ptr(rbx)).unwrap();
+        a.syscall().unwrap();
+        vec![fl]
+    });
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    cpu.flush(); // the block holding fld1 is gone; the saved FIP must not point at stale cache
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    let mut fip = [0u8; 8];
+    e.read(area + 8, &mut fip).unwrap();
+    assert_eq!(u64::from_le_bytes(fip), l[0]);
+}
