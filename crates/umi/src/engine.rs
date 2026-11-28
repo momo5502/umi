@@ -1030,14 +1030,24 @@ impl Vcpu {
     fn fix_fip(&mut self, ins: &Instruction) {
         use iced_x86::Mnemonic::*;
         let Ok(area) = self.effective_address(ins) else { return };
-        // (offset of FIP, width): fnstenv/fnsave use the 32-bit protected-mode layout; the
-        // FXSAVE legacy region (also the start of XSAVE areas) has FIP at 8, 64-bit wide with REX.W.
-        let (off, width) = match ins.mnemonic() {
-            Fnstenv | Fstenv | Fnsave | Fsave => (12u64, 4usize),
-            Fxsave64 | Xsave64 | Xsaveopt64 | Xsavec64 | Xsaves64 => (8, 8),
-            _ => (8, 4),
+        // Where the guest's instruction stored FIP, and how wide: the 14/94-byte (16-bit operand)
+        // layouts at +6 as u16, the 28/108-byte layouts at +12 as u32, the FXSAVE legacy region (also
+        // the start of XSAVE areas) at +8, 64-bit with REX.W.
+        let (off, width) = match ins.memory_size() {
+            MemorySize::FpuEnv14 | MemorySize::FpuState94 => (6u64, 2usize),
+            MemorySize::FpuEnv28 | MemorySize::FpuState108 => (12, 4),
+            _ => match ins.mnemonic() {
+                Fxsave64 | Xsave64 | Xsaveopt64 | Xsavec64 | Xsaves64 => (8, 8),
+                _ => (8, 4),
+            },
         };
-        let Ok(fip) = self.load(area + off, width) else { return };
+        // The full host FIP, from the FXSAVE the cache code did right after the guest's save.
+        let scratch = &self.ctx().fx_scratch.0;
+        let fip = if self.mode == Mode::X64 {
+            u64::from_le_bytes(scratch[8..16].try_into().unwrap())
+        } else {
+            u64::from(u32::from_le_bytes(scratch[8..12].try_into().unwrap()))
+        };
         let guest = self.block_at_host(fip).and_then(|b| b.meta_at(fip)).map(|m| m.guest_pc).filter(|&g| g != 0);
         if let Some(g) = guest {
             let _ = self.engine.guest_store(area + off, &g.to_le_bytes()[..width]);

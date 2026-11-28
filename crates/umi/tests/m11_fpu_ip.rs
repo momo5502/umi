@@ -81,3 +81,23 @@ fn saved_fip_survives_a_cache_flush() {
     e.read(area + 8, &mut fip).unwrap();
     assert_eq!(u64::from_le_bytes(fip), l[0]);
 }
+
+#[test]
+fn x86_fnsave_reports_fip_although_it_resets_the_fpu() {
+    // 32-bit fnsave (108 bytes): FIP at +12. fnsave reinitializes the FPU after storing.
+    let base = 0x0B28_0000;
+    let area = base + 0x1_0000;
+    let (e, mut cpu, l) = guest(base, 32, |a| {
+        let mut fl = a.create_label();
+        a.set_label(&mut fl).unwrap();
+        a.fldpi().unwrap();
+        a.mov(ebx, area as u32).unwrap();
+        a.fnsave(ptr(ebx)).unwrap();
+        a.sysenter().unwrap();
+        vec![fl]
+    });
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    let mut fip = [0u8; 4];
+    e.read(area + 12, &mut fip).unwrap();
+    assert_eq!(u32::from_le_bytes(fip), l[0] as u32);
+}

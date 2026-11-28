@@ -52,10 +52,16 @@ pub struct Context {
     /// Instruction budget left in the current chunk (low dword, signed; counted blocks only).
     pub remaining: u64,
     pub xsave: Xsave,
+    /// FXSAVE scratch: cache code stores the full x87 state here right after a guest state save,
+    /// so the FIP fixup sees the untruncated host FIP.
+    pub fx_scratch: FxArea,
 }
 
 #[repr(C, align(64))]
 pub struct Xsave(pub [u8; XSAVE_CAPACITY]);
+
+#[repr(C, align(64))]
+pub struct FxArea(pub [u8; 512]);
 
 pub const OFF_GPR: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, gpr) as u64;
 pub const OFF_RFLAGS: u64 = offset_of!(Context, state) as u64 + offset_of!(CpuState, rflags) as u64;
@@ -74,6 +80,7 @@ pub const OFF_EXIT_PTR: u64 = offset_of!(Context, exit_ptr) as u64;
 pub const OFF_STOP: u64 = offset_of!(Context, stop) as u64;
 pub const OFF_REMAINING: u64 = offset_of!(Context, remaining) as u64;
 pub const OFF_XSAVE: u64 = offset_of!(Context, xsave) as u64;
+pub const OFF_FX_SCRATCH: u64 = offset_of!(Context, fx_scratch) as u64;
 
 const _: () = assert!(OFF_XSAVE.is_multiple_of(64));
 

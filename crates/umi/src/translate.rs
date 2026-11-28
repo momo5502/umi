@@ -911,6 +911,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                 em.exit_site(ip, Exit::Unsupported { pc: ip, reason: "x87 state save through fs:/gs:" }, ip);
                 break;
             }
+            // Our own FXSAVE first records the untruncated FIP: before the guest's save, because
+            // fnsave/fsave reinitialize the FPU afterwards. State saves don't change FIP, and the
+            // scratch store into the context can't fault, so ordering is unaffected.
+            let scratch = env.ctx + OFF_FX_SCRATCH;
+            let x64 = mode == Mode::X64;
+            em.op(ip, 0, |a| if x64 { a.fxsave64(ptr(scratch)).unwrap() } else { a.fxsave(ptr(scratch as u32)).unwrap() });
             em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
             em.site(ip, SiteKind::FipFixup { ins });
             break;
