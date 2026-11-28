@@ -128,7 +128,8 @@ pub enum Exit {
     Hook { pc: u64 },
     /// A trapped instruction (see `Vcpu::set_trap`). The embedder emulates it; `rip == next`.
     Trap { insn: TrapInsn, pc: u64, next: u64 },
-    /// The instruction budget ran out exactly; `rip` is the next instruction to execute.
+    /// The instruction budget ran out exactly; `rip` is the next instruction to execute. With no
+    /// budget left, nothing of the next instruction is observable (hook exits included).
     BudgetExhausted,
     /// A `StopHandle` requested a stop; `rip` is the next instruction to execute.
     Stopped,

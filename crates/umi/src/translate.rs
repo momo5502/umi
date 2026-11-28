@@ -212,7 +212,9 @@ impl<'a> Em<'a> {
         match mode {
             Mode::X64 => {
                 a.mov(qword_ptr(r), value as i32).unwrap();
-                a.jmp(exit_stub).unwrap();
+                // Indirect through the context: the cache may be far from the stubs.
+                let _ = exit_stub;
+                a.jmp(qword_ptr(ctx + OFF_EXIT_PTR)).unwrap();
             }
             Mode::X86 => {
                 a.mov(dword_ptr(r as u32), value as i32).unwrap();

@@ -51,8 +51,9 @@ doc is updated with the results.
 ## P1: minimal translator
 
 - [x] Decoder front end (iced) with bitness from the vCPU mode; basic block builder (M1/M2).
-- [~] Emitter: verbatim copy, RIP-rel re-encode, `Exit::Unsupported` for unhandled forms. Open: far
-      RIP-relative lowering, a formal per-instruction support table.
+- [~] Emitter: verbatim copy, RIP-rel re-encode, `Exit::Unsupported` for unhandled forms. Far x64 code
+      gets a near-guest cache region so RIP-relative operands stay native (M6). Open: lowering for
+      operands beyond +-2 GiB of their code, a formal per-instruction support table.
 - [x] Control flow: guest-PC call/ret, direct linking, flags-free IBL (x64 and x86).
 - [x] Recovery metadata, fault → `Exit` with `fault_pc` / `resume_pc`.
 - [x] Syscall / int / sysenter / int3 / ud2 exits; opt-in traps for CPUID / RDTSC / RDTSCP / XGETBV (M4).

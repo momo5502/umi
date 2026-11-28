@@ -15,6 +15,7 @@ pub const SPILL_JMP: usize = 3;
 pub const SPILL_SEG: usize = 4;
 
 pub const XSAVE_CAPACITY: usize = 4096;
+pub const MAX_CACHE_REGIONS: usize = 8;
 
 #[repr(C, align(64))]
 pub struct Context {
@@ -34,10 +35,13 @@ pub struct Context {
     pub fault_code: u64,
     pub fault_addr: u64,
     pub fault_access: u64,
-    /// The cache range this context executes in, and where the VEH redirects to.
-    pub cache_lo: u64,
-    pub cache_hi: u64,
+    /// Code-cache ranges this context executes in ([lo, hi) pairs; `cache_count` used), and where
+    /// the VEH redirects to.
+    pub cache_ranges: [[u64; 2]; MAX_CACHE_REGIONS],
+    pub cache_count: u64,
     pub exit_from_handler: u64,
+    /// The exit stub's address: cache code far from the stubs leaves via `jmp [exit_ptr]`.
+    pub exit_ptr: u64,
     /// Far pointer (offset32, selector16) used to enter compatibility mode.
     pub far_ptr: u64,
     /// Guest TEB stack bounds installed while guest code runs (0 = keep the host's), and the
@@ -68,6 +72,7 @@ pub const OFF_FAR_PTR: u64 = offset_of!(Context, far_ptr) as u64;
 pub const OFF_GUEST_STACK_BOUNDS: u64 = offset_of!(Context, guest_stack_bounds) as u64;
 pub const OFF_HOST_STACK_BOUNDS: u64 = offset_of!(Context, host_stack_bounds) as u64;
 pub const OFF_SPILL: u64 = offset_of!(Context, spill) as u64;
+pub const OFF_EXIT_PTR: u64 = offset_of!(Context, exit_ptr) as u64;
 pub const OFF_STOP: u64 = offset_of!(Context, stop) as u64;
 pub const OFF_REMAINING: u64 = offset_of!(Context, remaining) as u64;
 pub const OFF_XSAVE: u64 = offset_of!(Context, xsave) as u64;

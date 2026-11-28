@@ -6,7 +6,7 @@
 //! Writes the Engine can't see (guest stores, host aliases) aren't detected yet (SMC comes later).
 
 use crate::context::*;
-use crate::host::memory::{self, Bump, LowRegion, MemError};
+use crate::host::memory::{self, Bump, LowRegion, MemError, NearRegion};
 use crate::host::veh;
 use crate::state::*;
 use crate::stubs::{self, Stubs};
@@ -239,6 +239,7 @@ impl Engine {
 const REGION_SIZE: usize = 64 << 20;
 const IBL_ENTRIES: u64 = 1 << 16;
 const STUB_AREA: u64 = 64 << 10;
+const NEAR_REGION_SIZE: usize = 64 << 20;
 
 /// A virtual CPU. Not `Send` across a `run`: a vCPU runs on the thread that calls `run`.
 pub struct Vcpu {
@@ -247,7 +248,11 @@ pub struct Vcpu {
     ctx: *mut Context,
     stubs: Stubs,
     ibl: [u64; 2],
-    cache: Bump,
+    /// Code caches: [0] is in the low region (all x86 code, and x64 code within reach), the rest
+    /// are near-guest regions for far x64 code.
+    caches: Vec<Bump>,
+    /// Backing memory of `caches[1..]`.
+    near: Vec<NearRegion>,
     blocks: Vec<Block>,
     by_guest: HashMap<(u64, Mode), usize>,
     by_host: BTreeMap<u64, usize>,
@@ -333,16 +338,18 @@ impl Vcpu {
         c.xsave_mask = engine.caps.xcr0;
         c.xsave.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // FCW
         c.xsave.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR
-        c.cache_lo = stub_lo;
-        c.cache_hi = base + REGION_SIZE as u64;
+        c.cache_ranges[0] = [stub_lo, base + REGION_SIZE as u64];
+        c.cache_count = 1;
         c.exit_from_handler = stubs.exit_from_handler;
+        c.exit_ptr = stubs.exit;
         Ok(Vcpu {
             engine: engine.clone(),
             region: Arc::new(region),
             ctx,
             stubs,
             ibl,
-            cache: Bump::new(cache_lo, base + REGION_SIZE as u64),
+            caches: vec![Bump::new(cache_lo, base + REGION_SIZE as u64)],
+            near: Vec::new(),
             blocks: Vec::new(),
             by_guest: HashMap::new(),
             by_host: BTreeMap::new(),
@@ -511,7 +518,9 @@ impl Vcpu {
         self.by_guest.clear();
         self.by_host.clear();
         self.sites.clear();
-        self.cache.reset();
+        for c in &mut self.caches {
+            c.reset();
+        }
         for t in self.ibl {
             unsafe { core::ptr::write_bytes(t as *mut u8, 0, (IBL_ENTRIES * 16) as usize) };
         }
@@ -527,8 +536,35 @@ impl Vcpu {
 
     /// Translate a block. `temp` blocks (a hook-skipping block, or a budget tail limited to
     /// `max_insns`) run once: they are not entered in the lookup or IBL tables.
+    /// The code cache for a block at `pc`: one whose whole range is within +-1.5 GiB of `pc`, so
+    /// typical RIP-relative operands of that code stay in reach.
+    fn cache_for(&mut self, pc: u64, mode: Mode) -> usize {
+        const REACH: u64 = 3 << 29; // 1.5 GiB
+        let near = |b: &Bump| pc.abs_diff(b.lo) < REACH && pc.abs_diff(b.hi) < REACH;
+        if mode == Mode::X86 || near(&self.caches[0]) {
+            return 0;
+        }
+        if let Some(i) = self.caches.iter().position(near) {
+            return i;
+        }
+        if self.caches.len() < MAX_CACHE_REGIONS {
+            if let Ok(r) = NearRegion::new(pc, NEAR_REGION_SIZE) {
+                let (lo, hi) = (r.base, r.base + r.size as u64);
+                self.near.push(r);
+                self.caches.push(Bump::new(lo, hi));
+                let i = self.caches.len() - 1;
+                let c = self.ctx_mut();
+                c.cache_ranges[i] = [lo, hi];
+                c.cache_count = (i + 1) as u64;
+                return i;
+            }
+        }
+        0 // RIP-relative operands out of reach report Unsupported
+    }
+
     fn translate_block(&mut self, pc: u64, mode: Mode, temp: Option<Temp>) -> Result<u64, Exit> {
         let mut retried = false;
+        let ci = self.cache_for(pc, mode);
         loop {
             let engine = self.engine.clone();
             let exec = move |a: u64, l: u64| engine.is_executable(a, l);
@@ -536,17 +572,17 @@ impl Vcpu {
                 ctx: self.ctx as u64,
                 exit_stub: self.stubs.exit,
                 ibl_table: self.ibl[mode as usize],
-                cache_lo: self.cache.lo,
-                cache_hi: self.cache.hi,
+                cache_lo: self.caches[ci].lo,
+                cache_hi: self.caches[ci].hi,
                 executable: &exec,
                 first_site: self.sites.len(),
                 policy: &self.policy,
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
                 max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
             };
-            let host_ip = (self.cache.next + 15) & !15;
+            let host_ip = (self.caches[ci].next + 15) & !15;
             let out = translate::translate(&env, pc, mode, host_ip)?;
-            let Some(host) = self.cache.alloc(out.code.len(), 16) else {
+            let Some(host) = self.caches[ci].alloc(out.code.len(), 16) else {
                 if retried {
                     return Err(Exit::Unsupported { pc, reason: "block larger than the code cache" });
                 }
@@ -609,7 +645,9 @@ impl Vcpu {
 
     fn patch(&mut self, site: usize, target_host: u64) {
         let p = self.sites[site].patch;
-        let rel = (target_host as i64 - (p as i64 + 4)) as i32;
+        let Ok(rel) = i32::try_from(target_host as i64 - (p as i64 + 4)) else {
+            return; // a different cache region out of rel32 reach: keep going through the dispatcher
+        };
         // SAFETY: `p` is the rel32 field of a link jump inside our cache. A 4-byte aligned store
         // isn't guaranteed here; single-vCPU M1 only patches while no guest code runs.
         unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
@@ -670,6 +708,11 @@ impl Vcpu {
             }
             if self.stop_flag().swap(0, Ordering::AcqRel) != 0 {
                 return Exit::Stopped;
+            }
+            // An exhausted budget wins over anything the next instruction would do (hook exits
+            // included, which aren't charged themselves).
+            if self.budget == Some(0) && self.chunk() <= 0 {
+                return Exit::BudgetExhausted;
             }
             let pc = self.state().rip;
             let mode = self.mode;

@@ -81,6 +81,39 @@ impl Drop for LowRegion {
     }
 }
 
+/// An RWX region within +-1 GiB of `center`, for code caches near far guest code (so RIP-relative
+/// operands keep their reach).
+pub struct NearRegion {
+    pub base: u64,
+    pub size: usize,
+}
+
+impl NearRegion {
+    pub fn new(center: u64, size: usize) -> Result<Self, MemError> {
+        const GIB: u64 = 1 << 30;
+        let lo = center.saturating_sub(GIB).max(0x1_0000) & !0xFFFF;
+        // HighestEndingAddress must be one below an allocation-granularity (64 KiB) boundary.
+        let hi = (center.saturating_add(GIB).min(0x7FFF_FFFF_0000) & !0xFFFF) - 1;
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: lo as *mut _, HighestEndingAddress: hi as *mut _, Alignment: 0 };
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&mut req as *mut MEM_ADDRESS_REQUIREMENTS).cast();
+        let p = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), core::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, &mut param, 1)
+        };
+        if p.is_null() {
+            return Err(MemError("no RWX region near the guest code", last_error()));
+        }
+        Ok(Self { base: p as u64, size })
+    }
+}
+
+impl Drop for NearRegion {
+    fn drop(&mut self) {
+        unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
 /// Bump allocator over a sub-range of a `LowRegion`.
 pub struct Bump {
     pub lo: u64,

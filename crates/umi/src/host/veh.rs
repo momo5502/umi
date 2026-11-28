@@ -50,7 +50,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let rec = &*(*info).ExceptionRecord;
     let cr = &mut *(*info).ContextRecord;
     let pc = cr.Rip;
-    if pc < ctx.cache_lo || pc >= ctx.cache_hi {
+    let n = ctx.cache_count as usize;
+    if !ctx.cache_ranges[..n].iter().any(|&[lo, hi]| pc >= lo && pc < hi) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     ctx.state.gpr = [
