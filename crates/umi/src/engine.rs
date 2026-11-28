@@ -41,6 +41,11 @@ impl From<MemError> for Error {
 
 const PAGE: u64 = 0x1000;
 
+const TF: u64 = 0x100;
+/// RFLAGS bits a CPL3 popf/iret may change (IF and IOPL are not, at IOPL 0): CF PF AF ZF SF TF DF OF
+/// NT AC ID.
+const USER_FLAGS: u64 = 0x0024_4DD5;
+
 /// Largest per-block budget chunk. The flags-free block-entry check treats a nonzero top byte of
 /// the 32-bit counter as negative, so the chunk must stay below 2^24.
 const CHUNK: u64 = 1 << 23;
@@ -758,6 +763,12 @@ impl Vcpu {
                 self.flush();
                 self.translated_selectors = sel;
             }
+            // Virtual TF: the host never single-steps cache code. A set TF selects single-step
+            // translation, and every instruction completed through the dispatcher reports a trap.
+            let tf = self.state().rflags & TF != 0;
+            if tf != self.policy.single_step {
+                self.set_policy(|p| p.single_step = tf);
+            }
             let pc = self.state().rip;
             let mode = self.mode;
             if let Some(skip) = self.hook_skip.take() {
@@ -789,12 +800,18 @@ impl Vcpu {
                     self.stubs.enter32
                 }
             };
+            self.state_mut().rflags &= !TF;
             let reason = {
                 let _cur = veh::enter(self.ctx);
                 // SAFETY: the enter stubs follow the Win64 ABI and return through an exit stub.
                 let f: extern "win64" fn() -> u64 = unsafe { core::mem::transmute(enter as usize) };
                 f()
             };
+            if tf {
+                self.state_mut().rflags |= TF;
+            }
+            // The trap after an instruction that completed while TF was set.
+            let step = |s: &Self| Exit::SingleStep { pc, next: s.state().rip };
             let site = (reason >> 8) as usize;
             match reason & 0xFF {
                 reason::LINK => {
@@ -803,6 +820,9 @@ impl Vcpu {
                     self.state_mut().rip = target;
                     // Link only if the target can be translated; otherwise the next loop iteration
                     // reports the exit at `target`. A flush while translating invalidates `site`.
+                    if tf {
+                        return step(self);
+                    }
                     let flushes = self.stats.cache_flushes;
                     if let Ok(h) = self.lookup_or_translate(target, site_mode) {
                         if self.stats.cache_flushes == flushes {
@@ -814,6 +834,9 @@ impl Vcpu {
                     self.stats.ibl_misses += 1;
                     let t = self.ctx().ibl_target;
                     self.state_mut().rip = t;
+                    if tf {
+                        return step(self);
+                    }
                 }
                 reason::SITE => match self.sites[site].kind {
                     SiteKind::Exit { exit, resume } => {
@@ -834,7 +857,19 @@ impl Vcpu {
                                 return self.deliver(Exit::Fault { pc: ins.ip(), fault });
                             }
                             Ok(Some(exit)) => return exit,
+                            Ok(None) if tf => return step(self),
                             Ok(None) => {}
+                        }
+                    }
+                    SiteKind::Flags { ins } => {
+                        self.state_mut().rip = ins.ip();
+                        if let Err(fault) = self.flags_insn(&ins) {
+                            self.refund(1);
+                            return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                        }
+                        // popf that sets TF traps only after the *next* instruction.
+                        if tf {
+                            return step(self);
                         }
                     }
                     SiteKind::Far { ins } => {
@@ -844,6 +879,9 @@ impl Vcpu {
                             return self.deliver(Exit::Fault { pc: ins.ip(), fault });
                         }
                         self.stats.far_transfers += 1;
+                        if tf {
+                            return step(self);
+                        }
                     }
                     SiteKind::Stop { pc } => {
                         self.state_mut().rip = pc;
@@ -885,6 +923,32 @@ impl Vcpu {
                 r => panic!("umi: corrupt exit reason {r:#x}"),
             }
         }
+    }
+
+    /// Emulate popf (always) and pushf (while single-stepping), keeping TF virtual.
+    fn flags_insn(&mut self, ins: &Instruction) -> Result<(), Fault> {
+        let w: u64 = match ins.code() {
+            Code::Popfq | Code::Pushfq => 8,
+            Code::Popfd | Code::Pushfd => 4,
+            _ => return Err(Fault::GeneralProtection), // 16-bit forms
+        };
+        let mask = self.sp_mask();
+        let sp = self.state().gpr[reg::RSP];
+        if matches!(ins.mnemonic(), Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq) {
+            let v = self.load(sp & mask, w as usize)?;
+            let fl = (self.state().rflags & !USER_FLAGS) | (v & USER_FLAGS) | 0x2;
+            let s = self.state_mut();
+            s.rflags = fl;
+            s.gpr[reg::RSP] = (sp.wrapping_add(w) & mask) | (sp & !mask);
+        } else {
+            // RF and VM read as 0.
+            let v = self.state().rflags & !0x3_0000;
+            let at = sp.wrapping_sub(w) & mask;
+            self.engine.guest_store(at, &v.to_le_bytes()[..w as usize])?;
+            self.state_mut().gpr[reg::RSP] = at | (sp & !mask);
+        }
+        self.state_mut().rip = ins.next_ip();
+        Ok(())
     }
 
     /// Emulate `mov sreg, r/m` / `pop sreg`. DS/ES/SS are flat: only the selector changes. FS/GS
@@ -1027,9 +1091,7 @@ impl Vcpu {
                 let new_mode = self.mode_for(sel).ok_or(Fault::GeneralProtection)?;
                 // iretq always pops RSP/SS; a same-privilege iretd doesn't.
                 let new_sp = if w == 8 { self.load(at(3), 8)? } else { at(3) | (sp & !mask) };
-                // User-modifiable flags. TF is not virtualized yet, so it is dropped.
-                const USER: u64 = 0x0024_4CD5;
-                let fl = (self.state().rflags & !USER) | (flags & USER) | 0x202;
+                let fl = (self.state().rflags & !USER_FLAGS) | (flags & USER_FLAGS) | 0x2;
                 let s = self.state_mut();
                 s.gpr[reg::RSP] = new_sp;
                 s.rflags = fl;

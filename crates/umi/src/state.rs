@@ -152,6 +152,10 @@ pub enum Exit {
     /// in `CpuState::sel` and `rip == next`; the embedder sets `fs_base`/`gs_base` from its
     /// descriptor tables and resumes. (DS/ES/SS loads are flat and don't exit.)
     SegmentLoad { seg: Seg, selector: u16, pc: u64, next: u64 },
+    /// Single-step trap (#DB): TF was set and the instruction at `pc` completed; `rip == next`
+    /// (which is the branch target for a taken branch). TF stays set in `CpuState::rflags`; the
+    /// embedder clears it to stop stepping.
+    SingleStep { pc: u64, next: u64 },
 }
 
 /// Instructions that can be trapped instead of executing natively.
@@ -173,7 +177,8 @@ impl Exit {
             | Exit::Unsupported { pc, .. }
             | Exit::Hook { pc }
             | Exit::Trap { pc, .. }
-            | Exit::SegmentLoad { pc, .. } => Some(pc),
+            | Exit::SegmentLoad { pc, .. }
+            | Exit::SingleStep { pc, .. } => Some(pc),
             Exit::BudgetExhausted | Exit::Stopped => None,
         }
     }

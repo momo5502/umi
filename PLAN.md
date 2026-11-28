@@ -77,6 +77,8 @@ doc is updated with the results.
 ## P2 / P3
 
 - P2: traces, return predictor, multi-vCPU, memory and basic-block hooks, an instrumentation API.
+  Done so far: IBL target check moved into a per-block prologue (2 scratch registers, one table jump);
+  virtual TF with `Exit::SingleStep` (popf/pushf/iret emulated, single-step translation mode).
 - P3: Linux host, then FreeBSD/PS5.
 
 ## Open items

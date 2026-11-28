@@ -46,6 +46,8 @@ pub enum SiteKind {
     Far { ins: Instruction },
     /// A segment register load (`mov sreg, r/m`, `pop sreg`), emulated by the dispatcher.
     SegLoad { ins: Instruction },
+    /// `popf` (always) and `pushf` (while single-stepping), emulated so TF stays virtual.
+    Flags { ins: Instruction },
     /// Block-entry budget check failed: the block at `pc` needs `n` more instructions than remain.
     /// Nothing of the block has executed.
     Budget { pc: u64, n: usize },
@@ -123,6 +125,9 @@ pub struct Policy {
     pub hooks: Vec<(u64, u64)>,
     /// Instructions that exit instead of executing natively.
     pub traps: Vec<TrapInsn>,
+    /// The guest's TF is set: one-instruction blocks, no direct links or IBL hits, so every
+    /// instruction returns to the dispatcher (which reports `Exit::SingleStep`).
+    pub single_step: bool,
 }
 
 impl Policy {
@@ -286,6 +291,26 @@ impl<'a> Em<'a> {
     /// table entry for the low 16 bits of the target. Every entry points at the IBL prologue of
     /// some block (which checks that it is the right one) or at the miss stub. Flags-free.
     fn ibl_tail(&mut self, pc: u64) {
+        if self.env.policy.single_step {
+            // Always take the miss path: the dispatcher must see every instruction.
+            let (mode, ctx, exit_stub) = (self.mode, self.env.ctx, self.env.exit_stub);
+            let (sa, sc) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX));
+            let target = self.word(ctx + OFF_IBL_TARGET);
+            self.op(pc, R_AC, |a| {
+                if mode == Mode::X64 {
+                    a.mov(target, rcx).unwrap();
+                    a.mov(rax, sa).unwrap();
+                    a.mov(rcx, sc).unwrap();
+                } else {
+                    a.mov(target, ecx).unwrap();
+                    a.mov(dword_ptr((ctx + OFF_IBL_TARGET) as u32 + 4), 0).unwrap();
+                    a.mov(eax, sa).unwrap();
+                    a.mov(ecx, sc).unwrap();
+                }
+                Self::emit_exit(a, mode, ctx, exit_stub, reason::IBL_MISS);
+            });
+            return;
+        }
         let table = self.env.ibl_table as i32;
         let x64 = self.x64();
         self.op(pc, R_AC, |a| {
@@ -747,7 +772,8 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     // Where the block falls through to if it ends without a branch.
     let mut fallthrough: Option<u64> = None;
 
-    while count < env.max_insns {
+    let max_insns = if policy.single_step { 1 } else { env.max_insns };
+    while count < max_insns {
         // A hooked instruction starts its own block.
         if count > 0 && policy.hooked(ip) {
             fallthrough = Some(ip);
@@ -815,7 +841,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                 break;
             }
             ip = next;
-            if next >= page_end || count == env.max_insns {
+            if next >= page_end || count == max_insns {
                 fallthrough = Some(next);
                 break;
             }
@@ -823,6 +849,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
 
         use Mnemonic::*;
+        if matches!(ins.mnemonic(), Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq)
+            || (policy.single_step && matches!(ins.mnemonic(), Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq))
+        {
+            em.site(ip, SiteKind::Flags { ins });
+            break;
+        }
         let trapped = match ins.mnemonic() {
             Cpuid => Some(TrapInsn::Cpuid),
             Rdtsc => Some(TrapInsn::Rdtsc),
@@ -870,7 +902,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                     fallthrough = Some(next); // don't run past the page we validated
                     break;
                 }
-                if count == env.max_insns {
+                if count == max_insns {
                     fallthrough = Some(next);
                 }
             }

@@ -164,6 +164,44 @@ fn main() {
     assert_eq!((nv, cv), (wv, wv));
     report("fnv hash 4 MiB (ALU loop)", n, c, w);
 
+    // msvcrt qsort of 200k u32 with a Rust comparator: real-library call/return traffic (every
+    // comparison is an indirect call from msvcrt into translated Rust code and a return).
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        extern "C" fn cmp(a: *const u32, b: *const u32) -> i32 {
+            unsafe { (*a).cmp(&*b) as i32 }
+        }
+        let qsort = unsafe {
+            let m = LoadLibraryA(c"msvcrt.dll".as_ptr() as _);
+            GetProcAddress(m, c"qsort".as_ptr() as _).unwrap() as usize
+        };
+        let native_qsort: extern "C" fn(*mut u32, usize, usize, extern "C" fn(*const u32, *const u32) -> i32) =
+            unsafe { core::mem::transmute(qsort) };
+        let input: Vec<u32> = data.iter().take(200_000).copied().collect();
+        let mut q = input.clone();
+        let (n, _) = best(
+            || {
+                q.copy_from_slice(&input);
+                native_qsort(q.as_mut_ptr(), q.len(), 4, cmp);
+            },
+            5,
+        );
+        // qsort's 3rd/4th arguments go in r8/r9; Runner::call sets only rcx/rdx.
+        let cmp_addr = cmp as *const () as u64;
+        let mut run = |r: &mut Runner| {
+            q.copy_from_slice(&input);
+            r.cpu.state_mut().gpr[reg::R8] = 4;
+            r.cpu.state_mut().gpr[reg::R9] = cmp_addr;
+            r.call(qsort as u64, q.as_mut_ptr() as u64, q.len() as u64);
+        };
+        let (c, _) = time(|| run(&mut r));
+        let (w, _) = best(|| run(&mut r), 5);
+        let mut reference = input.clone();
+        reference.sort_unstable();
+        assert!(q == reference, "guest qsort result differs");
+        report("msvcrt qsort 200k + cb", n, c, w);
+    }
+
     // S5 kernels as guest code: call/ret loop and 4-way indirect jump table, 20M iterations.
     let kernels = Kernels::new(&r.engine);
     for (name, f) in [("call/ret kernel 20M", kernels.call), ("jump table kernel 20M", kernels.jt)] {
