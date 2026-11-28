@@ -1,0 +1,115 @@
+//! Host virtual-memory primitives (Windows).
+
+use crate::state::Prot;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+#[derive(Debug)]
+pub struct MemError(pub &'static str, pub u32);
+
+fn last_error() -> u32 {
+    unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+/// Host protection for guest memory. Guest code never executes in place (it runs from the
+/// cache), so guest pages are never host-executable.
+fn host_prot(p: Prot) -> u32 {
+    match (p.contains(Prot::R) || p.contains(Prot::X), p.contains(Prot::W)) {
+        (_, true) => PAGE_READWRITE,
+        (true, false) => PAGE_READONLY,
+        (false, false) => PAGE_NOACCESS,
+    }
+}
+
+/// Commit guest memory at exactly `addr`. Fails, never clobbers, if anything is there.
+pub fn map_fixed(addr: u64, size: usize, prot: Prot) -> Result<(), MemError> {
+    let p = unsafe { VirtualAlloc(addr as *const _, size, MEM_RESERVE | MEM_COMMIT, host_prot(prot)) };
+    if p.is_null() {
+        return Err(MemError("VirtualAlloc(fixed) failed (range occupied?)", last_error()));
+    }
+    if p as u64 != addr {
+        unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        return Err(MemError("VirtualAlloc returned a different address", 0));
+    }
+    Ok(())
+}
+
+pub fn protect(addr: u64, size: usize, prot: Prot) -> Result<(), MemError> {
+    let mut old = 0;
+    if unsafe { VirtualProtect(addr as *const _, size, host_prot(prot), &mut old) } == 0 {
+        return Err(MemError("VirtualProtect failed", last_error()));
+    }
+    Ok(())
+}
+
+pub fn unmap(addr: u64) -> Result<(), MemError> {
+    if unsafe { VirtualFree(addr as *mut _, 0, MEM_RELEASE) } == 0 {
+        return Err(MemError("VirtualFree failed", last_error()));
+    }
+    Ok(())
+}
+
+/// An RWX region below 2 GiB for code cache, context blocks and IBL tables (strategy C2).
+pub struct LowRegion {
+    pub base: u64,
+    pub size: usize,
+}
+
+impl LowRegion {
+    pub fn new(size: usize) -> Result<Self, MemError> {
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: 0x1000_0000 as *mut _,
+            HighestEndingAddress: 0x7FFF_FFFF as *mut _,
+            Alignment: 0,
+        };
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&mut req as *mut MEM_ADDRESS_REQUIREMENTS).cast();
+        let p = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), core::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, &mut param, 1)
+        };
+        if p.is_null() {
+            return Err(MemError("no RWX region below 2 GiB", last_error()));
+        }
+        Ok(Self { base: p as u64, size })
+    }
+}
+
+impl Drop for LowRegion {
+    fn drop(&mut self) {
+        unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// Bump allocator over a sub-range of a `LowRegion`.
+pub struct Bump {
+    pub lo: u64,
+    pub hi: u64,
+    pub next: u64,
+}
+
+impl Bump {
+    pub fn new(lo: u64, hi: u64) -> Self {
+        Self { lo, hi, next: lo }
+    }
+
+    pub fn alloc(&mut self, size: usize, align: u64) -> Option<u64> {
+        let start = (self.next + align - 1) & !(align - 1);
+        let end = start.checked_add(size as u64)?;
+        if end > self.hi {
+            return None;
+        }
+        self.next = end;
+        Some(start)
+    }
+
+    pub fn reset(&mut self) {
+        self.next = self.lo;
+    }
+}
+
+pub fn flush_icache(addr: u64, size: usize) {
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(GetCurrentProcess(), addr as *const _, size);
+    }
+}

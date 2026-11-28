@@ -6,6 +6,11 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "decoder", "encoder", "block_encoder", "instr_info"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm"] }
 windows-sys.workspace = true

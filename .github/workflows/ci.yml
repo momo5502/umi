@@ -11,8 +11,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: cargo build --workspace --release --locked
+      - name: Tests
+        run: cargo test --workspace --release --locked
       - name: Clippy
-        run: cargo clippy --workspace --release --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
       - name: P0 platform spikes
         # Correctness assertions are required. Host-dependent features (owned FS base, ...) report
         # UNSUPPORTED/skipped inside the spike rather than failing.

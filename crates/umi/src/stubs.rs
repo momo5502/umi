@@ -1,0 +1,131 @@
+//! Generated per-vCPU enter/exit stubs (proven in spikes S1-S3, S2c).
+//!
+//! `enter` (Win64 ABI, no arguments) saves host nonvolatile state, swaps the TEB stack bounds,
+//! restores guest XSAVE state, RFLAGS and GPRs, then jumps to `ctx.host_target`. `enter32` does
+//! the same but far-jumps through `ctx.far_ptr` into compatibility mode. Cache code leaves through
+//! `exit`, which saves the guest state and returns `ctx.reason` to the caller of `enter`. The VEH
+//! continues at `exit_from_handler`, which has the GPRs and RFLAGS already captured.
+
+use crate::context::*;
+use crate::host::TEB_STACK_FIELDS;
+use iced_x86::code_asm::*;
+
+pub struct Stubs {
+    pub enter: u64,
+    #[allow(dead_code)] // used once x86 guests land (P1 M2)
+    pub enter32: u64,
+    pub exit: u64,
+    pub exit_from_handler: u64,
+    /// 64-bit trampoline for resuming compat-mode code after a VEH continue (S3 c').
+    #[allow(dead_code)] // used once x86 guests land (P1 M2)
+    pub resume32: u64,
+}
+
+const XMM_AREA: i32 = 10 * 16 + 16;
+const XMM_NV: [AsmRegisterXmm; 10] = [xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15];
+
+pub(crate) fn gpr64(i: usize) -> AsmRegister64 {
+    [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15][i]
+}
+
+/// Absolute disp32 memory operand.
+pub(crate) fn abs64(addr: u64) -> AsmMemoryOperand {
+    debug_assert!(addr < 0x8000_0000);
+    qword_ptr(addr)
+}
+
+fn far_jmp_mem(a: &mut CodeAssembler, ptr: u64) {
+    // jmp far m16:32: FF /5 with an absolute SIB disp32 operand.
+    let mut b = vec![0xFF, 0x2C, 0x25];
+    b.extend_from_slice(&(ptr as u32).to_le_bytes());
+    a.db(&b).unwrap();
+}
+
+pub(crate) type Emit<'a> = &'a mut dyn FnMut(&mut CodeAssembler, &[CodeLabel]) -> (u64, Vec<u64>);
+
+pub fn build(ctx: u64, emit: Emit) -> Stubs {
+    let c = |off: u64| abs64(ctx + off);
+
+    let enter_body = || {
+        let mut a = CodeAssembler::new(64).unwrap();
+        for r in [rbx, rbp, rdi, rsi, r12, r13, r14, r15] {
+            a.push(r).unwrap();
+        }
+        a.sub(rsp, XMM_AREA + 8).unwrap();
+        for (i, x) in XMM_NV.iter().enumerate() {
+            a.movdqu(xmmword_ptr(rsp + i as i32 * 16), *x).unwrap();
+        }
+        a.stmxcsr(dword_ptr(rsp + 160)).unwrap();
+        a.fnstcw(word_ptr(rsp + 164)).unwrap();
+        a.mov(c(OFF_HOST_RSP), rsp).unwrap();
+        // TEB stack bounds: always save the host's; install the guest's when configured.
+        let mut no_swap = a.create_label();
+        for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
+            a.mov(rax, qword_ptr(f).gs()).unwrap();
+            a.mov(c(OFF_HOST_STACK_BOUNDS + i as u64 * 8), rax).unwrap();
+        }
+        a.cmp(c(OFF_GUEST_STACK_BOUNDS), 0).unwrap();
+        a.je(no_swap).unwrap();
+        for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
+            a.mov(rax, c(OFF_GUEST_STACK_BOUNDS + i as u64 * 8)).unwrap();
+            a.mov(qword_ptr(f).gs(), rax).unwrap();
+        }
+        a.set_label(&mut no_swap).unwrap();
+        a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
+        a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
+        a.xrstor64(ptr(ctx + OFF_XSAVE)).unwrap();
+        a.push(c(OFF_RFLAGS)).unwrap();
+        a.popfq().unwrap();
+        for i in (0..16).filter(|&i| i != 4) {
+            a.mov(gpr64(i), c(OFF_GPR + i as u64 * 8)).unwrap();
+        }
+        a.mov(rsp, c(OFF_GPR + 4 * 8)).unwrap();
+        a
+    };
+    let mut a = enter_body();
+    a.jmp(c(OFF_HOST_TARGET)).unwrap();
+    let enter = emit(&mut a, &[]).0;
+    let mut a = enter_body();
+    far_jmp_mem(&mut a, ctx + OFF_FAR_PTR);
+    let enter32 = emit(&mut a, &[]).0;
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    for i in 0..16 {
+        a.mov(c(OFF_GPR + i as u64 * 8), gpr64(i)).unwrap();
+    }
+    a.mov(rsp, c(OFF_HOST_RSP)).unwrap();
+    a.pushfq().unwrap();
+    a.pop(c(OFF_RFLAGS)).unwrap();
+    let mut tail = a.create_label();
+    a.jmp(tail).unwrap();
+    let mut efh = a.create_label();
+    a.set_label(&mut efh).unwrap();
+    a.mov(rsp, c(OFF_HOST_RSP)).unwrap();
+    a.set_label(&mut tail).unwrap();
+    a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
+    a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
+    a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+    for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
+        a.mov(rax, c(OFF_HOST_STACK_BOUNDS + i as u64 * 8)).unwrap();
+        a.mov(qword_ptr(f).gs(), rax).unwrap();
+    }
+    a.ldmxcsr(dword_ptr(rsp + 160)).unwrap();
+    a.fldcw(word_ptr(rsp + 164)).unwrap();
+    for (i, x) in XMM_NV.iter().enumerate() {
+        a.movdqu(*x, xmmword_ptr(rsp + i as i32 * 16)).unwrap();
+    }
+    a.add(rsp, XMM_AREA + 8).unwrap();
+    for r in [r15, r14, r13, r12, rsi, rdi, rbp, rbx] {
+        a.pop(r).unwrap();
+    }
+    a.cld().unwrap();
+    a.mov(rax, c(OFF_REASON)).unwrap();
+    a.ret().unwrap();
+    let (exit, l) = emit(&mut a, &[efh]);
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    far_jmp_mem(&mut a, ctx + OFF_FAR_PTR);
+    let resume32 = emit(&mut a, &[]).0;
+
+    Stubs { enter, enter32, exit, exit_from_handler: l[0], resume32 }
+}
