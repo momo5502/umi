@@ -238,7 +238,8 @@ impl Engine {
 
     /// Store to guest memory as the guest would: requires write permission. Invalidates
     /// translations if the target is also executable.
-    pub(crate) fn guest_store(&self, addr: u64, data: &[u8]) -> Result<(), Fault> {
+    /// `vcpu`: the storing vCPU (its own translations are flushed through `code_gen` anyway).
+    pub(crate) fn guest_store(&self, addr: u64, data: &[u8], vcpu: Option<*const VcpuShared>) -> Result<(), Fault> {
         let fault = Fault::Access { addr, access: Access::Write };
         let (_, m) = self.covering(addr, data.len() as u64).ok_or(fault)?;
         if !m.prot.contains(Prot::W) {
@@ -252,6 +253,7 @@ impl Engine {
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
         if m.prot.contains(Prot::X) {
             self.code_gen.fetch_add(1, Ordering::Release);
+            self.invalidate_vcpus(vcpu);
         }
         Ok(())
     }
@@ -297,7 +299,7 @@ pub struct Vcpu {
     /// are near-guest regions for far x64 code.
     caches: Vec<Bump>,
     /// Backing memory of `caches[1..]`.
-    near: Vec<NearRegion>,
+    near: Vec<Arc<NearRegion>>,
     blocks: Vec<Block>,
     by_guest: HashMap<(u64, Mode), usize>,
     by_host: BTreeMap<u64, usize>,
@@ -352,6 +354,10 @@ pub(crate) struct VcpuShared {
     thread: Mutex<Option<windows_sys::Win32::Foundation::HANDLE>>,
     ibl: [u64; 2],
     ibl_miss: [u64; 2],
+    /// Keep the memory the addresses above point into alive as long as anyone can reach this
+    /// (an invalidating thread may hold it while the vCPU itself is dropped).
+    _low: Arc<LowRegion>,
+    near: Mutex<Vec<Arc<NearRegion>>>,
 }
 
 // SAFETY: the raw handle and addresses are only used under the mutexes / for atomic-free patching
@@ -377,10 +383,21 @@ impl VcpuShared {
         // from leaving/entering `run` (it takes this lock around run).
         let mut links = self.links.lock().unwrap();
         let thread = self.thread.lock().unwrap();
-        let suspended = match *thread {
-            Some(h) => (unsafe { SuspendThread(h) }) != u32::MAX,
-            None => false,
-        };
+        if let Some(h) = *thread {
+            // SuspendThread is asynchronous: a GetThreadContext only returns once the thread has
+            // actually stopped. If either fails, don't touch code it may be executing; it still
+            // flushes at its next dispatcher entry (via code_gen).
+            if (unsafe { SuspendThread(h) }) == u32::MAX {
+                return;
+            }
+            let mut ctx: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT = unsafe { core::mem::zeroed() };
+            ctx.ContextFlags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
+            if unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(h, &mut ctx) } == 0 {
+                unsafe { ResumeThread(h) };
+                return;
+            }
+        }
+        let suspended = thread.is_some();
         for &(p, rel) in links.iter() {
             // SAFETY: a link rel32 inside the vCPU's cache; its thread is suspended or not in run.
             unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
@@ -443,12 +460,20 @@ impl Vcpu {
         c.cache_count = 1;
         c.exit_from_handler = stubs.exit_from_handler;
         c.exit_ptr = stubs.exit;
-        let shared = Arc::new(VcpuShared { links: Mutex::new(Vec::new()), thread: Mutex::new(None), ibl, ibl_miss: miss });
+        let region = Arc::new(region);
+        let shared = Arc::new(VcpuShared {
+            links: Mutex::new(Vec::new()),
+            thread: Mutex::new(None),
+            ibl,
+            ibl_miss: miss,
+            _low: region.clone(),
+            near: Mutex::new(Vec::new()),
+        });
         engine.vcpus.lock().unwrap().push(Arc::downgrade(&shared));
         let mut vcpu = Vcpu {
             engine: engine.clone(),
             shared,
-            region: Arc::new(region),
+            region,
             ctx,
             stubs,
             ibl,
@@ -678,6 +703,8 @@ impl Vcpu {
         if self.caches.len() < MAX_CACHE_REGIONS {
             if let Ok(r) = NearRegion::new(pc, NEAR_REGION_SIZE) {
                 let (lo, hi) = (r.base, r.base + r.size as u64);
+                let r = Arc::new(r);
+                self.shared.near.lock().unwrap().push(r.clone());
                 self.near.push(r);
                 self.caches.push(Bump::new(lo, hi));
                 let i = self.caches.len() - 1;
@@ -1050,7 +1077,7 @@ impl Vcpu {
         };
         let guest = self.block_at_host(fip).and_then(|b| b.meta_at(fip)).map(|m| m.guest_pc).filter(|&g| g != 0);
         if let Some(g) = guest {
-            let _ = self.engine.guest_store(area + off, &g.to_le_bytes()[..width]);
+            let _ = self.engine.guest_store(area + off, &g.to_le_bytes()[..width], Some(Arc::as_ptr(&self.shared)));
         }
     }
 
@@ -1073,7 +1100,7 @@ impl Vcpu {
             // RF and VM read as 0.
             let v = self.state().rflags & !0x3_0000;
             let at = sp.wrapping_sub(w) & mask;
-            self.engine.guest_store(at, &v.to_le_bytes()[..w as usize])?;
+            self.engine.guest_store(at, &v.to_le_bytes()[..w as usize], Some(Arc::as_ptr(&self.shared)))?;
             self.state_mut().gpr[reg::RSP] = at | (sp & !mask);
         }
         self.state_mut().rip = ins.next_ip();
@@ -1191,8 +1218,8 @@ impl Vcpu {
                     let w = width as u64;
                     let cs_at = sp.wrapping_sub(w) & mask;
                     let ip_at = sp.wrapping_sub(2 * w) & mask;
-                    self.engine.guest_store(cs_at, &u64::from(self.cs()).to_le_bytes()[..width])?;
-                    self.engine.guest_store(ip_at, &next.to_le_bytes()[..width])?;
+                    self.engine.guest_store(cs_at, &u64::from(self.cs()).to_le_bytes()[..width], Some(Arc::as_ptr(&self.shared)))?;
+                    self.engine.guest_store(ip_at, &next.to_le_bytes()[..width], Some(Arc::as_ptr(&self.shared)))?;
                     self.state_mut().gpr[reg::RSP] = ip_at | (sp & !mask);
                 }
                 self.set_rip_for(new_mode, off);
