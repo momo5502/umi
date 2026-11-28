@@ -1,5 +1,5 @@
 use iced_x86::code_asm::*;
-use umi::{reg, Engine, Exit, Prot, Vcpu};
+use umi::{reg, Access, Engine, Exit, Fault, Prot, Vcpu};
 
 fn run_ret(cpu: &mut Vcpu, engine: &Engine, entry: u64, stack: u64, sentinel: u64) {
     engine.write(stack, &sentinel.to_le_bytes()).unwrap();
@@ -108,4 +108,52 @@ fn guest_write_restores_a_direct_link_into_the_changed_page() {
     assert_eq!(cpu.state().gpr[reg::RBX], 10);
     assert!(cpu.stats.blocks_invalidated >= 1);
     assert_eq!(cpu.stats.cache_flushes, 0);
+}
+
+#[test]
+fn partial_rep_smc_is_invalidated_before_the_fault_exit_returns() {
+    let base = 0x0ec0_0000;
+    let writer = base;
+    let function = base + 0x1000;
+    let blocked_page = base + 0x2000;
+    let source = base + 0x4000;
+    let stack = base + 0x6_8000;
+    let sentinel = base + 0x0100;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1000, Prot::RX).unwrap();
+    engine.map(function, 0x1000, Prot::RWX).unwrap();
+    engine.map(blocked_page, 0x1000, Prot::R).unwrap();
+    engine.map(source, 0x2000, Prot::RW).unwrap();
+    engine.map(base + 0x6_0000, 0x10000, Prot::RW).unwrap();
+    engine.write(sentinel, &[0x0f, 0x05]).unwrap();
+    engine.write(function, &[0xb8, 1, 0, 0, 0, 0xc3]).unwrap();
+    let mut patch = vec![0x90_u8; 0x1000];
+    patch[..4].copy_from_slice(&9_u32.to_le_bytes());
+    patch[4] = 0xc3;
+    engine.write(source, &patch).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.rep().movsb().unwrap();
+    a.syscall().unwrap();
+    engine.write(writer, &a.assemble(writer).unwrap()).unwrap();
+
+    let mut reader = Vcpu::new(&engine).unwrap();
+    run_ret(&mut reader, &engine, function, stack, sentinel);
+    assert_eq!(reader.state().gpr[reg::RAX], 1);
+
+    let mut patcher = Vcpu::new(&engine).unwrap();
+    patcher.state_mut().rip = writer;
+    patcher.state_mut().gpr[reg::RSP] = stack + 0x1000;
+    patcher.state_mut().gpr[reg::RSI] = source;
+    patcher.state_mut().gpr[reg::RDI] = function + 1;
+    patcher.state_mut().gpr[reg::RCX] = 0x1000;
+    assert!(matches!(
+        patcher.run(),
+        Exit::Fault { fault: Fault::Access { addr, access: Access::Write }, .. } if addr == blocked_page
+    ));
+    let mut immediate = [0; 4];
+    engine.read(function + 1, &mut immediate).unwrap();
+    assert_eq!(u32::from_le_bytes(immediate), 9, "REP committed writes before its later-page fault");
+
+    run_ret(&mut reader, &engine, function, stack, sentinel);
+    assert_eq!(reader.state().gpr[reg::RAX], 9, "fault exit must not leave a stale peer translation");
 }

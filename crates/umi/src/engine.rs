@@ -1,9 +1,13 @@
-//! Engine (guest memory, shared) and Vcpu (context, code cache, run loop).
+//! Engine (guest memory and invalidation, shared) and Vcpu (context, code caches, dispatcher).
 //!
-//! M1 scope: one code cache per vCPU (context strategy C2 embeds the vCPU's context address in its
-//! translations, ARCHITECTURE §6), x64 guests. Any change to executable guest memory through the
-//! Engine bumps a generation counter, and each vCPU flushes its whole cache when it notices.
-//! Writes the Engine can't see (guest stores, host aliases) aren't detected yet (SMC comes later).
+//! Each vCPU has its own code caches (context strategy C2 embeds the vCPU's context address in its
+//! translations, ARCHITECTURE §6). Code changes (guest stores into code, Engine::write/protect/
+//! unmap) queue their range on every vCPU, which drops just the affected blocks (§8); running peers
+//! are unlinked and waited for until they have left their caches.
+//!
+//! Lock order: `maps` → `code_pages` → `space` → `invalidation`-free. Raw host accesses to guest
+//! memory (read/write/guest_load/guest_store) hold `maps` across the access, so a concurrent unmap
+//! or protect can't pull the memory away; protection changes happen under `space`.
 
 use crate::context::*;
 use crate::host::memory::{self, Bump, LowRegion, MemError, NearRegion};
@@ -105,8 +109,9 @@ impl Engine {
         if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
             return Err(Error::Misaligned);
         }
+        let end = addr.checked_add(size).ok_or(Error::Misaligned)?;
         let mut maps = self.maps.write().unwrap();
-        if let Some((&s, m)) = maps.range(..addr + size).next_back() {
+        if let Some((&s, m)) = maps.range(..end).next_back() {
             if s + m.size > addr {
                 return Err(Error::Occupied);
             }
@@ -139,14 +144,40 @@ impl Engine {
         Ok(())
     }
 
-    fn covering(&self, addr: u64, len: u64) -> Option<(u64, Mapping)> {
-        let maps = self.maps.read().unwrap();
+    /// The mapping containing all of `[addr, addr+len)`, looked up in a held `maps` guard.
+    fn find(maps: &BTreeMap<u64, Mapping>, addr: u64, len: u64) -> Option<(u64, Mapping)> {
+        let end = addr.checked_add(len)?;
         let (&s, &m) = maps.range(..=addr).next_back()?;
-        (addr + len <= s + m.size).then_some((s, m))
+        (end <= s + m.size).then_some((s, m))
+    }
+
+    fn covering(&self, addr: u64, len: u64) -> Option<(u64, Mapping)> {
+        Self::find(&self.maps.read().unwrap(), addr, len)
     }
 
     fn forget_code_pages(&self, addr: u64, size: u64) {
-        self.code_pages.lock().unwrap().retain(|&p| p < addr || p >= addr + size);
+        let end = addr.saturating_add(size);
+        let mut pages = self.code_pages.lock().unwrap();
+        forget_pages(&mut pages, addr, end);
+    }
+
+    /// The mappings covering `[addr, addr+len)` as contiguous pieces (`addr`, `len`, mapping), or
+    /// None if any byte is unmapped. Accesses may straddle adjacent mappings, like on hardware.
+    fn pieces(maps: &BTreeMap<u64, Mapping>, addr: u64, len: u64) -> Option<Vec<(u64, u64, Mapping)>> {
+        let end = addr.checked_add(len)?;
+        let mut out = Vec::new();
+        let mut a = addr;
+        while a < end {
+            let (&s, &m) = maps.range(..=a).next_back()?;
+            let m_end = s + m.size;
+            if a >= m_end {
+                return None;
+            }
+            let e = end.min(m_end);
+            out.push((a, e - a, m));
+            a = e;
+        }
+        Some(out)
     }
 
     /// Note that translated code was read from `[start, end)`. Pages the guest may write get
@@ -161,7 +192,7 @@ impl Engine {
                 .range(..=p)
                 .next_back()
                 .is_some_and(|(&s, m)| p + PAGE <= s + m.size && m.prot.contains(Prot::W) && m.prot.contains(Prot::X));
-            if writable_code && !pages.contains(&p) && memory::protect(p, PAGE as usize, Prot::R).is_ok() {
+            if writable_code && !pages.contains(&p) && self.space.lock().unwrap().protect(p, PAGE, Prot::R).is_ok() {
                 pages.insert(p);
             }
             p += PAGE;
@@ -177,10 +208,8 @@ impl Engine {
         if !pages.remove(&page) {
             return false;
         }
-        if let Some((&s, m)) = maps.range(..=page).next_back() {
-            if page + PAGE <= s + m.size {
-                let _ = memory::protect(page, PAGE as usize, m.prot);
-            }
+        if let Some((_, m)) = Self::find(&maps, page, PAGE) {
+            let _ = self.space.lock().unwrap().protect(page, PAGE, m.prot);
         }
         true
     }
@@ -203,16 +232,25 @@ impl Engine {
 
     /// Write guest memory regardless of guest protection, and invalidate translations.
     pub fn write(&self, addr: u64, data: &[u8]) -> Result<(), Error> {
-        let (_, m) = self.covering(addr, data.len() as u64).ok_or(Error::NotMapped)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let maps = self.maps.read().unwrap();
+        let (_, m) = Self::find(&maps, addr, data.len() as u64).ok_or(Error::NotMapped)?;
         let page_lo = addr & !(PAGE - 1);
         let page_hi = (addr + data.len() as u64 + PAGE - 1) & !(PAGE - 1);
-        let space = self.space.lock().unwrap();
-        space.protect(page_lo, page_hi - page_lo, Prot::RW)?;
-        // SAFETY: the range is mapped guest memory, now host-writable.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
-        space.protect(page_lo, page_hi - page_lo, m.prot)?;
-        drop(space);
-        self.forget_code_pages(page_lo, page_hi - page_lo);
+        {
+            // Under `code_pages` + `space`: nobody re-protects the pages between our protection
+            // change and the copy, and the code-page set stays consistent with host protection.
+            let mut pages = self.code_pages.lock().unwrap();
+            forget_pages(&mut pages, page_lo, page_hi);
+            let space = self.space.lock().unwrap();
+            space.protect(page_lo, page_hi - page_lo, Prot::RW)?;
+            // SAFETY: mapped guest memory (held `maps`), host-writable now.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
+            space.protect(page_lo, page_hi - page_lo, m.prot)?;
+        }
+        drop(maps);
         if m.prot.contains(Prot::X) {
             self.invalidate(Some((addr, addr + data.len() as u64)), None);
         }
@@ -229,15 +267,48 @@ impl Engine {
     pub(crate) fn invalidate(&self, range: Option<(u64, u64)>, except: Option<*const VcpuShared>) {
         let _serial = self.invalidation.lock().unwrap();
         // Allocate before suspending anyone: a suspended thread may hold the heap lock.
-        let list: Vec<_> = self.vcpus.lock().unwrap().iter().filter_map(|w| w.upgrade()).collect();
+        let list: Vec<_> = {
+            let mut vcpus = self.vcpus.lock().unwrap();
+            vcpus.retain(|w| w.strong_count() > 0);
+            vcpus.iter().filter_map(|w| w.upgrade()).collect()
+        };
         for v in &list {
-            v.pending.lock().unwrap().push(range);
+            let mut q = v.pending.lock().unwrap();
+            // Bounded while the vCPU is idle: a full flush subsumes everything, and a range already
+            // covered by a queued one adds nothing.
+            match range {
+                None => {
+                    q.clear();
+                    q.push(None);
+                }
+                Some((lo, hi)) => {
+                    let covered = q.iter().any(|e| match *e {
+                        None => true,
+                        Some((l, h)) => l <= lo && hi <= h,
+                    });
+                    if !covered {
+                        q.push(range);
+                    }
+                }
+            }
+            drop(q);
+            v.pending_flag.store(true, Ordering::SeqCst);
         }
         for v in list {
             if Some(Arc::as_ptr(&v)) == except {
                 continue;
             }
+            // Quiescence: a peer inside translated code may still be running a stale block. Unlink
+            // it, then wait until it has left the cache; it can't enter again without seeing
+            // `pending_flag` (it sets `in_cache` and then rechecks the flag, both SeqCst). So once
+            // this returns, no peer runs code translated before the change. Leaving the cache takes
+            // no lock, so waiting under the invalidation lock can't deadlock; a vCPU in its
+            // dispatcher (e.g. another writer) is never waited for.
+            let exits = v.exits.load(Ordering::SeqCst);
             v.unlink_all();
+            while v.in_cache.load(Ordering::SeqCst) && v.exits.load(Ordering::SeqCst) == exits {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -245,19 +316,34 @@ impl Engine {
     /// translations if the target is also executable.
     /// `vcpu`: the storing vCPU (it isn't unlinked: it is in its dispatcher).
     pub(crate) fn guest_store(&self, addr: u64, data: &[u8], vcpu: Option<*const VcpuShared>) -> Result<(), Fault> {
-        let fault = Fault::Access { addr, access: Access::Write };
-        let (_, m) = self.covering(addr, data.len() as u64).ok_or(fault)?;
-        if !m.prot.contains(Prot::W) {
-            return Err(fault);
+        let maps = self.maps.read().unwrap();
+        let len = data.len() as u64;
+        let pieces = Self::pieces(&maps, addr, len).ok_or(Fault::Access { addr, access: Access::Write })?;
+        // All-or-nothing: every piece must be writable before any byte is stored.
+        if let Some(&(a, _, _)) = pieces.iter().find(|(_, _, m)| !m.prot.contains(Prot::W)) {
+            return Err(Fault::Access { addr: a, access: Access::Write });
         }
-        // Code-protected pages become host-writable again first (and translations get dropped).
-        let last = addr + data.len() as u64 - 1;
-        self.smc_fault(addr);
-        self.smc_fault(last);
-        // SAFETY: mapped, guest-writable, now host-writable memory.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
-        if m.prot.contains(Prot::X) {
-            self.invalidate(Some((addr, addr + data.len() as u64)), vcpu);
+        let code = pieces.iter().any(|(_, _, m)| m.prot.contains(Prot::X));
+        {
+            // Code-protected pages become host-writable again; hold the locks across the copy so
+            // no translator re-protects them in between.
+            let mut pages = self.code_pages.lock().unwrap();
+            let space = self.space.lock().unwrap();
+            for &(a, n, m) in &pieces {
+                let mut page = a & !(PAGE - 1);
+                while page < a + n {
+                    if pages.remove(&page) {
+                        let _ = space.protect(page, PAGE, m.prot);
+                    }
+                    page += PAGE;
+                }
+            }
+            // SAFETY: mapped (held `maps`), guest-writable, host-writable memory.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
+        }
+        drop(maps);
+        if code {
+            self.invalidate(Some((addr, addr + len)), vcpu);
         }
         Ok(())
     }
@@ -268,23 +354,24 @@ impl Engine {
 
     /// Load from guest memory as the guest would: requires read permission.
     pub(crate) fn guest_load(&self, addr: u64, out: &mut [u8]) -> Result<(), Fault> {
-        let fault = Fault::Access { addr, access: Access::Read };
-        let (_, m) = self.covering(addr, out.len() as u64).ok_or(fault)?;
-        if !m.prot.contains(Prot::R) {
-            return Err(fault);
+        let maps = self.maps.read().unwrap();
+        let pieces = Self::pieces(&maps, addr, out.len() as u64).ok_or(Fault::Access { addr, access: Access::Read })?;
+        if let Some(&(a, _, _)) = pieces.iter().find(|(_, _, m)| !m.prot.contains(Prot::R)) {
+            return Err(Fault::Access { addr: a, access: Access::Read });
         }
-        // SAFETY: mapped, host-readable memory.
+        // SAFETY: mapped (held `maps`), host-readable memory.
         unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         Ok(())
     }
 
     /// Read guest memory regardless of guest protection (it must not be PROT NONE).
     pub fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), Error> {
-        let (_, m) = self.covering(addr, out.len() as u64).ok_or(Error::NotMapped)?;
+        let maps = self.maps.read().unwrap();
+        let (_, m) = Self::find(&maps, addr, out.len() as u64).ok_or(Error::NotMapped)?;
         if m.prot == Prot::NONE {
             return Err(Error::NotMapped);
         }
-        // SAFETY: mapped and host-readable.
+        // SAFETY: mapped (held `maps`) and host-readable.
         unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         Ok(())
     }
@@ -365,8 +452,14 @@ unsafe impl Sync for StopHandle {}
 pub(crate) struct VcpuShared {
     /// Changed guest code ranges this vCPU must drop translations for (`None` = everything).
     pending: Mutex<Vec<Option<(u64, u64)>>>,
-    /// Patched link jumps: (rel32 address, original rel32 pointing at the dispatcher stub).
-    links: Mutex<Vec<(u64, i32)>>,
+    /// Set (SeqCst) whenever `pending` gets work.
+    pending_flag: std::sync::atomic::AtomicBool,
+    /// The vCPU is executing translated code (between entering and leaving the cache).
+    in_cache: std::sync::atomic::AtomicBool,
+    /// Incremented every time the vCPU leaves the cache.
+    exits: AtomicU64,
+    /// Patched link jumps: rel32 address -> original rel32 (pointing at the dispatcher stub).
+    links: Mutex<HashMap<u64, i32>>,
     /// The host thread inside `run`, if any (a real handle, owned).
     thread: Mutex<Option<windows_sys::Win32::Foundation::HANDLE>>,
     ibl: [u64; 2],
@@ -409,15 +502,18 @@ impl VcpuShared {
             if (unsafe { SuspendThread(h) }) == u32::MAX {
                 return;
             }
-            let mut ctx: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT = unsafe { core::mem::zeroed() };
-            ctx.ContextFlags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
-            if unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(h, &mut ctx) } == 0 {
+            // GetThreadContext needs a 16-byte aligned CONTEXT (windows-sys only guarantees 8).
+            #[repr(C, align(16))]
+            struct Aligned(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+            let mut ctx: Aligned = unsafe { core::mem::zeroed() };
+            ctx.0.ContextFlags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
+            if unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(h, &mut ctx.0) } == 0 {
                 unsafe { ResumeThread(h) };
                 return;
             }
         }
         let suspended = true;
-        for &(p, rel) in links.iter() {
+        for (&p, &rel) in links.iter() {
             // SAFETY: a link rel32 inside the vCPU's cache; its thread is suspended or not in run.
             unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
             memory::flush_icache(p, 4); // before the thread resumes
@@ -485,7 +581,10 @@ impl Vcpu {
         let region = Arc::new(region);
         let shared = Arc::new(VcpuShared {
             pending: Mutex::new(Vec::new()),
-            links: Mutex::new(Vec::new()),
+            pending_flag: Default::default(),
+            in_cache: Default::default(),
+            exits: AtomicU64::new(0),
+            links: Mutex::new(HashMap::new()),
             thread: Mutex::new(None),
             ibl,
             ibl_miss: miss,
@@ -849,7 +948,11 @@ impl Vcpu {
 
     /// Apply queued code changes: drop exactly the translations with code in the changed ranges.
     fn drain_invalidations(&mut self) {
-        let pending = core::mem::take(&mut *self.shared.pending.lock().unwrap());
+        let pending = {
+            let mut q = self.shared.pending.lock().unwrap();
+            self.shared.pending_flag.store(false, Ordering::SeqCst);
+            core::mem::take(&mut *q)
+        };
         if pending.iter().any(Option::is_none) {
             self.flush();
             return;
@@ -887,8 +990,10 @@ impl Vcpu {
                 *e = self.shared.ibl_miss[mode as usize];
             }
         }
+        let mut links = self.shared.links.lock().unwrap();
         for site in self.incoming.remove(&id).unwrap_or_default() {
             let s = self.sites[site];
+            links.remove(&s.patch);
             if let Some(orig) = s.orig {
                 // SAFETY: a link rel32 in our cache; this thread is in the dispatcher.
                 unsafe { core::ptr::write_unaligned(s.patch as *mut i32, orig) };
@@ -916,7 +1021,7 @@ impl Vcpu {
         if self.sites[site].orig.is_none() {
             self.sites[site].orig = Some(original);
         }
-        links.push((p, original));
+        links.entry(p).or_insert(original);
         unsafe { core::ptr::write_unaligned(p as *mut i32, rel) };
         drop(links);
         if let Some(target) = self.block_id_at_host(target_host) {
@@ -931,6 +1036,11 @@ impl Vcpu {
         let shared = self.shared.clone();
         let _thread = ThreadRegistration::new(&shared);
         let exit = self.run_inner();
+        // A store into code may have been interrupted before its retry completed (or committed
+        // part of a REP): invalidate before the embedder can observe anything.
+        for range in core::mem::take(&mut self.deferred_smc) {
+            self.engine.invalidate(Some(range), Some(Arc::as_ptr(&self.shared)));
+        }
         // Unspent budget of the current chunk goes back to the total.
         let chunk = self.chunk();
         if let Some(left) = self.budget.as_mut() {
@@ -1014,6 +1124,8 @@ impl Vcpu {
                     });
                 }
             }
+            // If the cache-entry handshake bails, the same temporary translation is wanted again.
+            let retry_temp = temp;
             let host = match temp.take() {
                 Some(t) => self.translate_block(pc, mode, Some(t)),
                 None => self.lookup_or_translate(pc, mode),
@@ -1034,6 +1146,15 @@ impl Vcpu {
                     self.stubs.enter32
                 }
             };
+            // Handshake with invalidators: announce we're entering the cache, then make sure no
+            // invalidation slipped in after our last drain (else go drain it first).
+            self.shared.in_cache.store(true, Ordering::SeqCst);
+            if self.shared.pending_flag.load(Ordering::SeqCst) {
+                self.shared.in_cache.store(false, Ordering::SeqCst);
+                self.shared.exits.fetch_add(1, Ordering::SeqCst);
+                temp = retry_temp;
+                continue;
+            }
             self.state_mut().rflags &= !TF;
             let reason = {
                 let _cur = veh::enter(self.ctx);
@@ -1041,6 +1162,11 @@ impl Vcpu {
                 let f: extern "win64" fn() -> u64 = unsafe { core::mem::transmute(enter as usize) };
                 f()
             };
+            self.shared.in_cache.store(false, Ordering::SeqCst);
+            self.shared.exits.fetch_add(1, Ordering::SeqCst);
+            if reason & 0xFF != reason::FAULT {
+                self.smc_retries = 0; // guest code ran: the retry streak is over
+            }
             if tf {
                 self.state_mut().rflags |= TF;
             }
@@ -1519,5 +1645,20 @@ impl Drop for ThreadRegistration<'_> {
         if let Some(h) = self.0.thread.lock().unwrap().take() {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
         }
+    }
+}
+
+/// Remove `[lo, hi)`'s pages from the code-page set: by page when the range is small, by scan when
+/// the set is.
+fn forget_pages(pages: &mut HashSet<u64>, lo: u64, hi: u64) {
+    let n = hi.saturating_sub(lo) / PAGE + 1;
+    if n <= pages.len() as u64 {
+        let mut p = lo & !(PAGE - 1);
+        while p < hi {
+            pages.remove(&p);
+            p += PAGE;
+        }
+    } else {
+        pages.retain(|&p| p < lo || p >= hi);
     }
 }

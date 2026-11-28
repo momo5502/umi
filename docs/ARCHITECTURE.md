@@ -164,21 +164,30 @@ recovery metadata (§10).
 **Implemented:**
 - A guest page that is both writable and executable gets host-write-protected *before* the translator
   reads it (so a concurrent store can't slip in between decode and protect).
-- A guest store to such a page faults in cache code. The fault handler restores the page's host
-  protection and queues the page's range on every vCPU; the store is then re-executed from a
-  one-instruction translation that doesn't re-protect the page, and execution continues through the
-  dispatcher. Stale code later in the current block therefore never runs.
-- **Per-page invalidation:** each vCPU drains its queue at dispatcher entry and drops only the blocks with
-  code on the changed pages: out of the lookup table, out of the IBL table, and every link into them
-  restored to its dispatcher stub. Dead code stays in memory until a full flush, so code still running
-  stays valid. Engine::write/protect/unmap and dispatcher-emulated stores (far-call pushes, pushf, FIP
-  fixups) queue their ranges the same way; `set_host_code` queues a full flush.
-- **Other vCPUs** (multi-vCPU): running peers are suspended (synchronously: SuspendThread plus
-  GetThreadContext), all their direct links restored and their IBL tables reset, then resumed, so they
-  reach their dispatcher at the next block boundary and drain their queue. One engine-wide lock
-  serializes invalidations (no mutual suspension), and a vCPU's shared part owns its code memory, so an
-  invalidator can never touch freed memory. A store whose protection another vCPU removed meanwhile is
-  retried instead of being reported as a fault.
+- A guest store to such a page faults in cache code. The fault handler only restores the page's host
+  protection and *defers* the change: the store is re-executed from a one-instruction translation
+  that doesn't re-protect the page, and only once it has retired (or `run` exits for any other
+  reason, e.g. a partial REP that faults later) is the page's range queued on every vCPU. Before
+  that point nothing could have observed the new bytes; after it, no peer can run the old ones.
+- **Per-page invalidation:** each vCPU drains its queue at dispatcher entry and drops only the blocks
+  whose decoded source bytes lie on the changed pages: out of the lookup table, out of the IBL table,
+  and every link into them restored to its dispatcher stub. Dead code stays in memory until a full
+  flush, so code still running stays valid. A later lookup reinstalls IBL entries. Engine::write/
+  protect/unmap and dispatcher-emulated stores (far-call pushes, pushf, FIP fixups) queue their ranges
+  the same way; `set_host_code` queues a full flush.
+- **Quiescence before return** (multi-vCPU): an invalidation completes before it returns. Each running
+  peer is suspended (SuspendThread plus GetThreadContext, which waits for the suspension), its direct
+  links restored and IBL tables reset, and resumed; then the invalidator waits until that peer has
+  left its cache. A vCPU entering its cache first sets `in_cache` and then re-checks its pending
+  flag (both SeqCst), so it either sees the queued work or is seen and waited for. Leaving the cache
+  takes no lock, so waiting under the engine-wide invalidation lock can't deadlock, and a vCPU in
+  its dispatcher (e.g. another writer) is never waited for. Idle vCPUs are not touched: they drain
+  their queue before entering. A store whose protection another vCPU removed meanwhile is retried
+  instead of being reported as a fault.
+- **Host access locking:** raw accesses to guest memory (Engine::read/write, emulated loads/stores)
+  hold the mapping table across the access, and protection changes happen under one lock (order:
+  maps, code pages, reservations), so concurrent unmap/protect/tracking can't pull memory from under
+  a copy. Emulated accesses may straddle adjacent mappings (checked piece by piece, all-or-nothing).
 
 **Still open:**
 - Pages written constantly while executing (JITs mixing code and data) pay a fault and a retranslation
