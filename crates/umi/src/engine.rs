@@ -49,8 +49,8 @@ const PAGE: u64 = 0x1000;
 const CHECK_MODE_THRESHOLD: u32 = 4;
 /// ... within this window.
 const CHECK_MODE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
-/// SMC hit-table size at which expired entries are pruned.
-const SMC_HITS_PRUNE_AT: usize = 256;
+/// Most pages the SMC hit table tracks at once.
+const SMC_HITS_CAP: usize = 256;
 
 const TF: u64 = 0x100;
 /// RFLAGS bits a CPL3 popf/iret may change (IF and IOPL are not, at IOPL 0): CF PF AF ZF SF TF DF OF
@@ -281,9 +281,13 @@ impl Engine {
         let hits = {
             let now = std::time::Instant::now();
             let mut h = self.smc_hits.lock().unwrap();
-            // Bounded: once the table is large, forget pages whose window has expired.
-            if h.len() >= SMC_HITS_PRUNE_AT {
+            // Bounded: a new page at the cap first prunes expired windows; if the table is still
+            // full, the page isn't tracked (it just stays in fault mode).
+            if !h.contains_key(&page) && h.len() >= SMC_HITS_CAP {
                 h.retain(|_, (start, _)| now.duration_since(*start) < CHECK_MODE_WINDOW);
+                if h.len() >= SMC_HITS_CAP {
+                    return false;
+                }
             }
             let (start, n) = h.entry(page).or_insert((now, 0));
             // Only faults within one window count: rare writes never add up to check mode.
