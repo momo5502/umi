@@ -59,7 +59,10 @@ doc is updated with the results.
 - [~] Segment virtualization: fs:/gs: memory operands (incl. moffs forms, indirect branches and far
       pointers) rewritten against the guest bases (M3). Open: selector operations, fs:/gs: string ops.
 - [x] Far transitions 32↔64: far jmp/call (ptr16:32, m16:32, m16:64), retf, iretd/iretq (M2).
-- [ ] SMC (write-protect, invalidate, single-step write, re-arm), `invalidate()` API, epoch reclaim.
+- [~] SMC: writable code pages are host-write-protected; a guest store faults, invalidates (whole-cache
+      flush for now), single-steps the store from an untracked translation, and re-arms on the next
+      translation (M5). Open: per-page invalidation with unlinking, thrash/check mode, epoch reclaim
+      for multi-vCPU.
 - [x] Hooks: exec address/range, global per-instruction, removal at the hook exit; exact budget; async stop (M4).
 - [ ] C ABI + C++ header.
 - [ ] Runner + test suite: raw code blobs for x64 and x86, differential testing against native execution

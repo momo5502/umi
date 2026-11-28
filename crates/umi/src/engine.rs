@@ -15,7 +15,8 @@ use iced_x86::code_asm::{CodeAssembler, CodeLabel};
 use iced_x86::{BlockEncoderOptions, Code, Instruction, MemorySize, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Debug)]
 pub enum Error {
@@ -55,6 +56,9 @@ pub struct Engine {
     maps: RwLock<BTreeMap<u64, Mapping>>,
     /// Bumped by every change that may invalidate translations.
     code_gen: AtomicU64,
+    /// Writable guest pages holding translated code, made host-read-only so a guest store faults
+    /// and invalidates (SMC, ARCHITECTURE §8).
+    code_pages: Mutex<HashSet<u64>>,
     caps: crate::host::HostCaps,
 }
 
@@ -78,7 +82,7 @@ impl Engine {
             None => return Err(Error::UnsupportedHost("could not determine the user-mode shadow stack policy")),
         }
         veh::install();
-        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), caps }))
+        Ok(Arc::new(Engine { maps: RwLock::new(BTreeMap::new()), code_gen: AtomicU64::new(0), code_pages: Mutex::new(HashSet::new()), caps }))
     }
 
     pub fn host_caps(&self) -> &crate::host::HostCaps {
@@ -104,6 +108,7 @@ impl Engine {
     pub fn protect(&self, addr: u64, prot: Prot) -> Result<(), Error> {
         let mut maps = self.maps.write().unwrap();
         let m = maps.get_mut(&addr).ok_or(Error::NotMapped)?;
+        self.forget_code_pages(addr, m.size);
         memory::protect(addr, m.size as usize, prot)?;
         m.prot = prot;
         self.code_gen.fetch_add(1, Ordering::Release);
@@ -112,7 +117,8 @@ impl Engine {
 
     pub fn unmap(&self, addr: u64) -> Result<(), Error> {
         let mut maps = self.maps.write().unwrap();
-        maps.remove(&addr).ok_or(Error::NotMapped)?;
+        let m = maps.remove(&addr).ok_or(Error::NotMapped)?;
+        self.forget_code_pages(addr, m.size);
         memory::unmap(addr)?;
         self.code_gen.fetch_add(1, Ordering::Release);
         Ok(())
@@ -122,6 +128,47 @@ impl Engine {
         let maps = self.maps.read().unwrap();
         let (&s, &m) = maps.range(..=addr).next_back()?;
         (addr + len <= s + m.size).then_some((s, m))
+    }
+
+    fn forget_code_pages(&self, addr: u64, size: u64) {
+        self.code_pages.lock().unwrap().retain(|&p| p < addr || p >= addr + size);
+    }
+
+    /// Note that translated code was read from `[start, end)`. Pages the guest may write get
+    /// host-write-protected, so the next guest store to them faults into `smc_fault`.
+    pub(crate) fn track_code(&self, start: u64, end: u64) {
+        // Lock order: `maps` before `code_pages` (as in `protect`/`unmap`).
+        let maps = self.maps.read().unwrap();
+        let mut pages = self.code_pages.lock().unwrap();
+        let mut p = start & !(PAGE - 1);
+        while p < end {
+            let writable_code = maps
+                .range(..=p)
+                .next_back()
+                .is_some_and(|(&s, m)| p + PAGE <= s + m.size && m.prot.contains(Prot::W) && m.prot.contains(Prot::X));
+            if writable_code && !pages.contains(&p) && memory::protect(p, PAGE as usize, Prot::R).is_ok() {
+                pages.insert(p);
+            }
+            p += PAGE;
+        }
+    }
+
+    /// A guest write fault at `addr`: if it hit a code-protected page, drop the protection,
+    /// invalidate translations and return true (the store must be retried).
+    pub(crate) fn smc_fault(&self, addr: u64) -> bool {
+        let page = addr & !(PAGE - 1);
+        let maps = self.maps.read().unwrap();
+        let mut pages = self.code_pages.lock().unwrap();
+        if !pages.remove(&page) {
+            return false;
+        }
+        if let Some((&s, m)) = maps.range(..=page).next_back() {
+            if page + PAGE <= s + m.size {
+                let _ = memory::protect(page, PAGE as usize, m.prot);
+            }
+        }
+        self.code_gen.fetch_add(1, Ordering::Release);
+        true
     }
 
     /// Whether `[addr, addr+len)` lies in one executable guest mapping.
@@ -138,6 +185,7 @@ impl Engine {
         // SAFETY: the range is mapped guest memory, now host-writable.
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
         memory::protect(page_lo, (page_hi - page_lo) as usize, m.prot)?;
+        self.forget_code_pages(page_lo, page_hi - page_lo);
         if m.prot.contains(Prot::X) {
             self.code_gen.fetch_add(1, Ordering::Release);
         }
@@ -152,7 +200,11 @@ impl Engine {
         if !m.prot.contains(Prot::W) {
             return Err(fault);
         }
-        // SAFETY: mapped, guest-writable (so host-writable) memory.
+        // Code-protected pages become host-writable again first (and translations get dropped).
+        let last = addr + data.len() as u64 - 1;
+        self.smc_fault(addr);
+        self.smc_fault(last);
+        // SAFETY: mapped, guest-writable, now host-writable memory.
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
         if m.prot.contains(Prot::X) {
             self.code_gen.fetch_add(1, Ordering::Release);
@@ -219,6 +271,8 @@ pub struct Vcpu {
 struct Temp {
     skip_hook: bool,
     max_insns: usize,
+    /// Don't write-protect the code's pages (single-stepping a store into them, SMC).
+    no_track: bool,
 }
 
 /// Identifies an execution hook (see `Vcpu::add_exec_hook`).
@@ -256,6 +310,7 @@ pub struct Stats {
     pub dispatcher_entries: u64,
     pub cache_flushes: u64,
     pub far_transfers: u64,
+    pub smc_invalidations: u64,
 }
 
 impl Vcpu {
@@ -527,6 +582,12 @@ impl Vcpu {
                 counted: out.counted,
             });
             self.by_host.insert(host, id);
+            if !temp.is_some_and(|t| t.no_track) {
+                let b = &self.blocks[id];
+                if let (Some(&first), Some(&last)) = (b.guest_pcs.first(), b.guest_pcs.last()) {
+                    self.engine.track_code(first, last + 16);
+                }
+            }
             if temp.is_none() {
                 self.by_guest.insert((pc, mode), id);
                 // IBL entry: (-guest_pc, host) at the low 16 bits of the guest pc.
@@ -614,7 +675,11 @@ impl Vcpu {
             let mode = self.mode;
             if let Some(skip) = self.hook_skip.take() {
                 if skip == (pc, mode) {
-                    temp = Some(Temp { skip_hook: true, max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns) });
+                    temp = Some(Temp {
+                        skip_hook: true,
+                        max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
+                        no_track: temp.is_some_and(|t| t.no_track),
+                    });
                 }
             }
             let host = match temp.take() {
@@ -704,12 +769,21 @@ impl Vcpu {
                         self.set_chunk(0);
                         self.refill();
                         if (left as usize) < need {
-                            temp = Some(Temp { skip_hook: false, max_insns: left as usize });
+                            temp = Some(Temp { skip_hook: false, max_insns: left as usize, no_track: false });
                         }
                     }
                     SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
                 },
-                reason::FAULT => return self.recover_fault(),
+                reason::FAULT => match self.recover_fault() {
+                    Ok(exit) => return exit,
+                    // A store into translated code: run just that instruction from a one-off,
+                    // untracked translation (so its page stays writable), then carry on.
+                    Err(()) => {
+                        self.stats.smc_invalidations += 1;
+                        temp = Some(Temp { skip_hook: true, max_insns: 1, no_track: true });
+                        self.hook_skip = None;
+                    }
+                },
                 r => panic!("umi: corrupt exit reason {r:#x}"),
             }
         }
@@ -850,7 +924,9 @@ impl Vcpu {
         exit
     }
 
-    fn recover_fault(&mut self) -> Exit {
+    /// Turn a captured host fault into a guest exit. `Err(())`: the fault was a guest store into
+    /// code-protected memory; guest state is restored to before the store, which must be retried.
+    fn recover_fault(&mut self) -> Result<Exit, ()> {
         let c = self.ctx();
         let host_pc = c.fault_host_pc;
         let (code, access, addr) = (c.fault_code as u32, c.fault_access, c.fault_addr);
@@ -895,7 +971,13 @@ impl Vcpu {
             0x8000_0002 => Fault::Alignment,
             c => Fault::Other(c),
         };
-        self.deliver(Exit::Fault { pc: meta.guest_pc, fault })
+        if let Fault::Access { addr, access: Access::Write } = fault {
+            if self.engine.smc_fault(addr) {
+                self.state_mut().rip = meta.guest_pc;
+                return Err(());
+            }
+        }
+        Ok(self.deliver(Exit::Fault { pc: meta.guest_pc, fault }))
     }
 }
 
