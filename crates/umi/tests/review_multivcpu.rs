@@ -16,7 +16,8 @@ fn simultaneous_vcpu_code_writes_complete_without_cross_suspension_deadlock() {
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let timeout = if cfg!(debug_assertions) { 120 } else { 10 };
+    let deadline = Instant::now() + Duration::from_secs(timeout);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert!(status.success(), "cross-invalidation child failed: {status}");
@@ -25,7 +26,7 @@ fn simultaneous_vcpu_code_writes_complete_without_cross_suspension_deadlock() {
         if Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("cross-invalidation child deadlocked for 10 seconds");
+            panic!("cross-invalidation child deadlocked for {timeout} seconds");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
