@@ -125,6 +125,13 @@ recovery metadata (§10).
     not usable from compat mode, where segment-relative linear addresses may truncate to 32 bits.
   TEB layout knowledge stays in the Windows host module. Which strategy is chosen per mode is a host
   decision made at init and reported by `HostConfig`.
+  - **S4 result (Windows 10.0.26300):** C1 is **unusable on Windows**, even though
+    `PF_RDWRFSGSBASE_AVAILABLE` is true. The kernel resets a user-written FS base to 0 on context
+    switches (observed after 0.5 ms to 1.2 s of polling, and always across `Sleep`). C2 holds up under
+    preemption (24 threads mixing 64-bit and compat mode). C3 works in 64-bit mode, with TlsAlloc
+    returning inline indices. A spill+reload costs about 2.8 TSC cycles for both C2 and C3.
+    **Windows plan:** C2 for both modes. C3 is an option for sharing 64-bit translations across vCPUs.
+    C1 remains a candidate only for Linux and FreeBSD hosts, after a stability check like S4's.
 - The engine **fully virtualizes** any segment it owns: prefixed operands, `mov` to/from the selector,
   push/pop of the selector, `rd/wr{fs,gs}base`, and `lar`/`lsl`/`verr` on it.
 - **Linux host (later):** the same model, with FSGSBASE detected via `AT_HWCAP2 & HWCAP2_FSGSBASE` and

@@ -29,7 +29,7 @@ in `spikes/` plus a short result note in `docs/spike-results.md`.
       around RSP unchanged.
 - [x] S3 (direct VEH continue into 0x23 fails; trampoline path passes): compat mode. 64→32→64 via selector 0x23, a fault in 32-bit code → VEH → resume in
       compat mode, SegCs preserved, host GS/TLS intact, DS/ES/FS selector and limit behavior.
-- [ ] S4: engine-owned FS base below 4 GiB. Check stability under preemption, faults and guest selector
+- [x] S4 (C1 is unusable on Windows: the kernel resets the FS base on context switch): engine-owned FS base below 4 GiB. Check stability under preemption, faults and guest selector
       loads; fall back to the TLS slot. Measure the cost of each context-access form.
 - [ ] S5: IBL microbenchmark. Inline hash hit cost vs native ret; call/ret-heavy loop, indirect jump
       table, straight-line ALU. Compare against native and QBDI.
@@ -43,7 +43,7 @@ minimal failing scenario**. A merely named fallback does not count. For example,
 x86→x64 lowering must run the same 32-bit test before x86-32 counts as validated. The architecture
 doc is updated with the results.
 
-- [ ] S7: context-access strategies C1/C2/C3 (ARCHITECTURE §6), each demonstrated in 64-bit mode and
+- [x] S7 (C2 for both modes, C3 for 64-bit mode; C1 rejected on Windows): context-access strategies C1/C2/C3 (ARCHITECTURE §6), each demonstrated in 64-bit mode and
       compat mode where applicable.
 - [ ] S8: mixed-mode identity. The same PC bytes are executed as x86 and as x64 and dispatch to
       different blocks.

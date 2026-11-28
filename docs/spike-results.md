@@ -87,3 +87,17 @@ The diagnostic direct-continuation failure is not an aggregate gate: the demonst
 Current assertions check selected registers, not every guest register and RFLAGS through the trampoline. The loop runs under ordinary host scheduling; this run does not measure or assert a particular preemption count. FS base, descriptor limits and compatibility-mode guard-stack behavior are separate gates.
 
 The external throwaway stack-probe harness was removed after its source was handed to claude-agent for integration.
+
+## S2b / S2c: extended state, retry, host canaries and guard delivery
+
+Command: `target/release/umi-spikes.exe s2b` — exit 0.
+
+| Case | Independently observed |
+|---|---|
+| Guest YMM2 through a fault exit | all four 64-bit lanes became `0x1001`; both low and high halves passed |
+| Guest control state through a fault exit | x87 FCW `0x027f`, MXCSR `0x9fc0` |
+| Host nonvolatile canaries | RBX/RBP/RDI/RSI/R12–R15 and all 128 bits of XMM6–XMM15 passed; mismatch mask `0x0` |
+| Repaired-fault retry | host changed the faulting page from NOACCESS to RW; re-entry at the same fault PC loaded `0x4242` into R14 and exited with reason 9 |
+| Integrated TEB swap and guard-adjacent INT3 | passed at 136 bytes above the guard; original host TEB bounds restored and handler ran below guest RSP |
+
+This closes the earlier untested YMM-upper-half, guest FCW/MXCSR, repaired-retry and listed host-register canary cases. It does not establish every XSAVE component or x87 data-register/status/tag preservation: the explicit extended-state pattern is YMM2 plus FCW and MXCSR. Host FCW/MXCSR preservation is not included in the register-canary mismatch mask.

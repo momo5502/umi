@@ -133,9 +133,25 @@ pub fn build_stubs(mem: &mut LowMem, ctx: u64, use_xsave: bool) -> Stubs {
     build_stubs_opts(mem, ctx, use_xsave, false)
 }
 
+pub fn build_stubs_opts(mem: &mut LowMem, ctx: u64, use_xsave: bool, teb_swap: bool) -> Stubs {
+    build_stubs_full(mem, ctx, StubOpts { xsave: use_xsave, teb_swap, own_fs: false })
+}
+
+#[derive(Clone, Copy)]
+pub struct StubOpts {
+    pub xsave: bool,
+    pub teb_swap: bool,
+    /// Context strategy C1: FS base = context block while guest code runs (host FS base saved in
+    /// scratch[7] and restored on exit).
+    pub own_fs: bool,
+}
+
+pub const OFF_HOST_FSBASE: u64 = 0x0F0;
+
 /// `teb_swap`: while guest code runs, the host TEB's stack bounds describe the guest stack, so the
 /// kernel's stack growth and guard handling work for guest-stack faults (omp-agent probe, S2c).
-pub fn build_stubs_opts(mem: &mut LowMem, ctx: u64, use_xsave: bool, teb_swap: bool) -> Stubs {
+pub fn build_stubs_full(mem: &mut LowMem, ctx: u64, opts: StubOpts) -> Stubs {
+    let StubOpts { xsave: use_xsave, teb_swap, own_fs } = opts;
     let caps = umi::host::detect();
     // Spike prerequisites; the engine must turn these into explicit init errors.
     assert!(caps.xsave_size as usize <= XSAVE_CAPACITY, "XSAVE area larger than the spike's fixed buffer");
@@ -166,6 +182,12 @@ pub fn build_stubs_opts(mem: &mut LowMem, ctx: u64, use_xsave: bool, teb_swap: b
                 a.mov(rax, c(OFF_GUEST_TEB_STACK + i)).unwrap();
                 a.mov(qword_ptr(f).gs(), rax).unwrap();
             }
+        }
+        if own_fs {
+            a.rdfsbase(rax).unwrap();
+            a.mov(c(OFF_HOST_FSBASE), rax).unwrap();
+            a.mov(eax, ctx as u32).unwrap();
+            a.wrfsbase(rax).unwrap();
         }
         if use_xsave {
             a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
@@ -212,6 +234,10 @@ pub fn build_stubs_opts(mem: &mut LowMem, ctx: u64, use_xsave: bool, teb_swap: b
         a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
         a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
         a.xsaveopt64(ptr(ctx + OFF_XSAVE)).unwrap();
+    }
+    if own_fs {
+        a.mov(rax, c(OFF_HOST_FSBASE)).unwrap();
+        a.wrfsbase(rax).unwrap();
     }
     if teb_swap {
         for (i, &f) in TEB_STACK_FIELDS.iter().enumerate() {
