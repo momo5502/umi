@@ -257,6 +257,11 @@ impl Space {
         Ok(())
     }
 
+    /// The ranges `disown` handed over that overlap `[lo, hi)`.
+    pub fn handed_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        self.handed.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect()
+    }
+
     /// Take back what `disown` handed over inside `[addr, addr+size)` once the embedder's mapping
     /// there is gone: the reservation the replacing mapping left behind, or the range itself if it
     /// was freed. Releasing it then frees it. Anything else there stays the embedder's.

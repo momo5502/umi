@@ -248,10 +248,14 @@ impl Engine {
             let mut space = self.space.lock().unwrap();
             for (s, n, external) in inside {
                 maps.remove(&s);
-                if external {
-                    space.reclaim(s, n);
-                } else {
+                if !external {
                     space.unmap(s, n);
+                }
+            }
+            // A handed-over range comes back once no mapping is left in it, however it was unmapped.
+            for (b, e) in space.handed_in(addr, end) {
+                if maps.range(..e).next_back().is_none_or(|(&s, m)| s + m.size <= b) {
+                    space.reclaim(b, e - b);
                 }
             }
         }

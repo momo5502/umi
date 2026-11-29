@@ -1,5 +1,5 @@
 //! Range-granular memory management (what an OS-level embedder needs): protect/unmap page subranges
-//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0C40_0000.
+//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0C50_0000.
 
 use iced_x86::code_asm::*;
 use umi::{reg, Access, Engine, Error, Exit, Fault, Prot, Vcpu};
@@ -232,6 +232,18 @@ fn a_reservation_mapped_over_comes_back_once_the_mapping_is_unmapped() {
         e.release(base, size);
         assert!(is_free(base, size as usize));
     }
+
+    let base = 0x0C40_0000u64;
+    e.reserve(base, size).unwrap();
+    assert_eq!(replace(base, size as usize), base);
+    e.map_external(base, size, Prot::RW).unwrap();
+    leave_reserved(base, size as usize);
+    e.unmap_range(base, PAGE).unwrap();
+    assert!(!e.owns(base));
+    e.unmap_range(base + PAGE, size - PAGE).unwrap();
+    assert!(e.owns(base));
+    e.release(base, size);
+    assert!(is_free(base, size as usize));
 
     let host = alloc(size as usize);
     e.map_external(host, size, Prot::RW).unwrap();
