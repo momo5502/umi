@@ -160,3 +160,57 @@ fn owned_ranges_list_reservations_in_a_window() {
     assert!(e.owned_ranges(base + 0x8_0000, base + 0x9_0000).is_empty());
     assert!(e.owned_ranges(base + 0x1000, base).is_empty(), "a reversed window is empty");
 }
+
+#[test]
+fn external_memory_is_guest_memory_in_place_and_never_freed() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let size = 0x2_0000;
+    let host = alloc(size);
+    e.map_external(host, size as u64, Prot::RW).unwrap();
+    e.write(host + 0x10, &[5]).unwrap();
+    // A guest store lands in the embedder's memory.
+    let code = 0x0BF8_0000;
+    e.map(code, PAGE, Prot::RX).unwrap();
+    e.map(code + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(rax, host).unwrap();
+    a.mov(byte_ptr(rax + 0x20), 9).unwrap();
+    a.syscall().unwrap();
+    e.write(code, &a.assemble(code).unwrap()).unwrap();
+    let mut cpu = Vcpu::new(&e).unwrap();
+    cpu.state_mut().gpr[reg::RSP] = code + 0x1_FF00;
+    cpu.state_mut().rip = code;
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    // SAFETY: the test's own allocation.
+    assert_eq!(unsafe { *((host + 0x20) as *const u8) }, 9);
+    assert_eq!(unsafe { *((host + 0x10) as *const u8) }, 5);
+    e.protect_range(host, PAGE, Prot::R).unwrap();
+    e.unmap_range(host, size as u64).unwrap();
+    // Still the embedder's: readable after the guest forgot it.
+    e.protect_range(host, PAGE, Prot::R).unwrap_err();
+    assert_eq!(unsafe { *((host + 0x10) as *const u8) }, 5);
+    // Memory the engine owns can't be claimed as external.
+    e.map(0x0BFC_0000, PAGE, Prot::RW).unwrap();
+    assert!(matches!(e.map_external(0x0BFC_0000, PAGE, Prot::RW), Err(Error::Occupied)));
+}
+
+#[cfg(windows)]
+mod windows_or_linux {
+    pub fn alloc(size: usize) -> u64 {
+        extern "system" {
+            fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
+        }
+        // SAFETY: a fresh committed RW allocation.
+        unsafe { VirtualAlloc(core::ptr::null_mut(), size, 0x3000, 0x04) as u64 }
+    }
+}
+
+#[cfg(not(windows))]
+mod windows_or_linux {
+    pub fn alloc(size: usize) -> u64 {
+        let layout = std::alloc::Layout::from_size_align(size, 0x1_0000).unwrap();
+        // SAFETY: a fresh, suitably aligned allocation (never freed: the test process ends).
+        unsafe { std::alloc::alloc_zeroed(layout) as u64 }
+    }
+}

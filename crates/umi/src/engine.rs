@@ -69,6 +69,8 @@ const HOST_CS32: u16 = 0x23;
 struct Mapping {
     size: u64,
     prot: Prot,
+    /// Memory the embedder owns and mapped in as it is: never freed by the engine.
+    external: bool,
 }
 
 /// Guest memory at identity addresses. Shared by all vCPUs.
@@ -143,7 +145,32 @@ impl Engine {
             }
         }
         self.space.lock().unwrap().map(addr, size, prot).map_err(|_| Error::Occupied)?;
-        maps.insert(addr, Mapping { size, prot });
+        maps.insert(addr, Mapping { size, prot, external: false });
+        Ok(())
+    }
+
+    /// Make memory the embedder already owns at `[addr, addr+size)` (page aligned) guest memory at
+    /// its own address, with `prot`. The engine never frees it: unmapping only forgets it. Fails with
+    /// `Occupied` if it overlaps a guest mapping or the engine's own address space.
+    pub fn map_external(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
+        if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
+            return Err(Error::Misaligned);
+        }
+        let end = addr.checked_add(size).ok_or(Error::Misaligned)?;
+        let mut maps = self.maps.write().unwrap();
+        if let Some((&s, m)) = maps.range(..end).next_back() {
+            if s + m.size > addr {
+                return Err(Error::Occupied);
+            }
+        }
+        let space = self.space.lock().unwrap();
+        let mut owned = false;
+        space.owned_in(addr, end, |_, _| owned = true);
+        if owned {
+            return Err(Error::Occupied);
+        }
+        space.protect(addr, size, prot)?;
+        maps.insert(addr, Mapping { size, prot, external: true });
         Ok(())
     }
 
@@ -165,8 +192,8 @@ impl Engine {
     fn split_at(maps: &mut BTreeMap<u64, Mapping>, at: u64) {
         if let Some((&s, &m)) = maps.range(..at).next_back() {
             if s + m.size > at {
-                maps.insert(s, Mapping { size: at - s, prot: m.prot });
-                maps.insert(at, Mapping { size: s + m.size - at, prot: m.prot });
+                maps.insert(s, Mapping { size: at - s, prot: m.prot, external: m.external });
+                maps.insert(at, Mapping { size: s + m.size - at, prot: m.prot, external: m.external });
             }
         }
     }
@@ -205,7 +232,7 @@ impl Engine {
         let mut maps = self.maps.write().unwrap();
         Self::split_at(&mut maps, addr);
         Self::split_at(&mut maps, end);
-        let inside: Vec<(u64, u64)> = maps.range(addr..end).map(|(&s, m)| (s, m.size)).collect();
+        let inside: Vec<(u64, u64, bool)> = maps.range(addr..end).map(|(&s, m)| (s, m.size, m.external)).collect();
         if inside.is_empty() {
             return Ok(());
         }
@@ -213,9 +240,11 @@ impl Engine {
         self.forget_check_pages(addr, size);
         {
             let mut space = self.space.lock().unwrap();
-            for (s, n) in inside {
+            for (s, n, external) in inside {
                 maps.remove(&s);
-                space.unmap(s, n);
+                if !external {
+                    space.unmap(s, n);
+                }
             }
         }
         drop(maps);
@@ -276,7 +305,9 @@ impl Engine {
         let m = maps.remove(&addr).ok_or(Error::NotMapped)?;
         self.forget_code_pages(addr, m.size);
         self.forget_check_pages(addr, m.size);
-        self.space.lock().unwrap().unmap(addr, m.size);
+        if !m.external {
+            self.space.lock().unwrap().unmap(addr, m.size);
+        }
         drop(maps);
         self.invalidate(Some((addr, addr + m.size)), None);
         Ok(())

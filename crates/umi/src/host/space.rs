@@ -33,6 +33,24 @@ fn last_error() -> u32 {
 }
 
 impl Space {
+    /// `[addr, addr+size)` split into the parts inside this space's reservations (true) and outside
+    /// them (false: memory the embedder owns, mapped into the guest as it is).
+    fn segments(&self, addr: u64, size: u64) -> Vec<(u64, u64, bool)> {
+        let end = addr + size;
+        let mut out = Vec::new();
+        let mut p = addr;
+        while p < end {
+            let inside = self.res.range(..=p).next_back().filter(|(&b, r)| p < b + r.size).map(|(&b, r)| b + r.size);
+            let e = match inside {
+                Some(r_end) => end.min(r_end),
+                None => self.res.range(p..).next().map_or(end, |(&b, _)| b.min(end)),
+            };
+            out.push((p, e - p, inside.is_some()));
+            p = e;
+        }
+        out
+    }
+
     /// `[addr, addr+size)` split at reservation boundaries (all of it must be reserved).
     fn chunks(&self, addr: u64, size: u64) -> Vec<(u64, u64)> {
         let end = addr + size;
@@ -183,8 +201,10 @@ impl Space {
         }
     }
 
+    /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
+    /// the embedder mapped into the guest as it is (`Engine::map_external`).
     pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
-        for (a, n) in self.chunks(addr, size) {
+        for (a, n, _) in self.segments(addr, size) {
             super::memory::protect(a, n as usize, prot)?;
         }
         Ok(())
