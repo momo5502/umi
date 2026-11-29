@@ -30,8 +30,8 @@ fn release(base: u64, size: u64) {
 }
 
 /// The host mappings overlapping `[lo, hi)`, clipped to it: (start, end, protection, private anonymous).
-fn host_areas(lo: u64, hi: u64) -> Vec<(u64, u64, i32, bool)> {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
+fn host_areas(lo: u64, hi: u64) -> Option<Vec<(u64, u64, i32, bool)>> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     let mut out = Vec::new();
     for line in maps.lines() {
         let mut fields = line.split_ascii_whitespace();
@@ -48,7 +48,7 @@ fn host_areas(lo: u64, hi: u64) -> Vec<(u64, u64, i32, bool)> {
         let private_anonymous = p[3] == b'p' && fields.nth(3).is_none();
         out.push((start.max(lo), stop.min(hi), prot, private_anonymous));
     }
-    out
+    Some(out)
 }
 
 impl Space {
@@ -309,15 +309,17 @@ impl Space {
         valid
     }
 
-    /// Release what is left in the ranges `disown` handed over that overlap `[addr, addr+size)`:
-    /// the embedder says its mapping there is gone. The inaccessible private anonymous areas there
+    /// Release what is left of the handed-over address space in `[addr, addr+size)`: the
+    /// embedder says its mapping there is gone. The inaccessible private anonymous areas in it
     /// (what a driver keeps after unmapping a placed mapping) are unmapped; anything else stays.
+    /// The rest of a handed range stays handed over.
     pub fn reclaim(&mut self, addr: u64, size: u64) {
         let end = addr + size;
-        let ranges: Vec<(u64, u64)> = self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b, e)).collect();
-        for (b, e) in ranges {
-            self.handed.remove(&b);
-            for (s, t, prot, private_anonymous) in host_areas(b, e) {
+        let handed: Vec<(u64, u64)> =
+            self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b.max(addr), e.min(end))).collect();
+        super::release_handed(&mut self.handed, addr, end);
+        for (b, e) in handed {
+            for (s, t, prot, private_anonymous) in host_areas(b, e).unwrap_or_default() {
                 if prot == libc::PROT_NONE && private_anonymous {
                     release(s, t - s);
                 }
@@ -327,13 +329,38 @@ impl Space {
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
     /// the embedder mapped into the guest as it is (`Engine::map_external`).
-    pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
-        // mprotect changes the areas of a range one by one and stops at the first it can't change,
-        // without undoing the others.
-        let before = host_areas(addr, addr + size);
-        for (a, n, _) in self.segments(addr, size) {
+    /// `before` holds the protections the engine recorded for the guest mappings in the range;
+    /// the rest of the engine's own reservations there has no access.
+    pub fn protect(&self, addr: u64, size: u64, prot: Prot, before: &[(u64, u64, Prot)]) -> Result<(), MemError> {
+        // mprotect stops at the first area it can't change without undoing the others, so what a
+        // failure leaves changed is restored from these.
+        let mut restore: Vec<(u64, u64, i32)> = Vec::new();
+        let segments = self.segments(addr, size);
+        for &(a, n, owned) in &segments {
+            if owned {
+                let mut p = a;
+                for &(b, m, old) in before {
+                    let (lo, hi) = (b.max(a), (b + m).min(a + n));
+                    if lo >= hi {
+                        continue;
+                    }
+                    if p < lo {
+                        restore.push((p, lo, libc::PROT_NONE));
+                    }
+                    restore.push((lo, hi, host_prot(old)));
+                    p = hi;
+                }
+                if p < a + n {
+                    restore.push((p, a + n, libc::PROT_NONE));
+                }
+            } else {
+                let areas = host_areas(a, a + n).ok_or(MemError("reading /proc/self/maps failed", 0))?;
+                restore.extend(areas.into_iter().map(|(s, t, old, _)| (s, t, old)));
+            }
+        }
+        for (a, n, _) in segments {
             if let Err(error) = super::memory::protect(a, n as usize, prot) {
-                for &(s, t, old, _) in &before {
+                for &(s, t, old) in &restore {
                     unsafe { libc::mprotect(s as *mut c_void, (t - s) as usize, old) };
                 }
                 return Err(error);

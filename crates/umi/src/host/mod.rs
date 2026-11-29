@@ -31,6 +31,21 @@ pub mod veh;
 
 pub mod thread;
 
+/// Take `[lo, hi)` out of a space's handed-over ranges (start -> end), keeping what is left of
+/// them on either side.
+fn release_handed(handed: &mut std::collections::BTreeMap<u64, u64>, lo: u64, hi: u64) {
+    let overlapping: Vec<(u64, u64)> = handed.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
+    for (b, e) in overlapping {
+        handed.remove(&b);
+        if b < lo {
+            handed.insert(b, lo);
+        }
+        if e > hi {
+            handed.insert(hi, e);
+        }
+    }
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("Umi supports Windows and Linux x86-64 hosts");
 

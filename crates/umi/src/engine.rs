@@ -143,7 +143,7 @@ impl Engine {
             return Err(Error::Occupied);
         }
         // Protect first: a failure leaves the reservations the engine's.
-        space.protect(addr, size, prot)?;
+        space.protect(addr, size, prot, &[])?;
         if owned {
             space.disown(addr, size);
         }
@@ -168,7 +168,7 @@ impl Engine {
     pub fn protect(&self, addr: u64, prot: Prot) -> Result<(), Error> {
         let mut maps = self.maps.write().unwrap();
         let m = maps.get_mut(&addr).ok_or(Error::NotMapped)?;
-        self.space.lock().unwrap().protect(addr, m.size, prot)?;
+        self.space.lock().unwrap().protect(addr, m.size, prot, &[(addr, m.size, m.prot)])?;
         m.prot = prot;
         let size = m.size;
         drop(maps);
@@ -199,7 +199,8 @@ impl Engine {
         }
         Self::split_at(&mut maps, addr);
         Self::split_at(&mut maps, end);
-        self.space.lock().unwrap().protect(addr, size, prot)?;
+        let before: Vec<_> = maps.range(addr..end).map(|(&a, m)| (a, m.size, m.prot)).collect();
+        self.space.lock().unwrap().protect(addr, size, prot, &before)?;
         for (_, m) in maps.range_mut(addr..end) {
             m.prot = prot;
         }
@@ -374,15 +375,15 @@ impl Engine {
         {
             // Under `space`: nobody changes the protection between ours and the copy.
             let space = self.space.lock().unwrap();
-            for &(a, n, _) in &pieces {
+            for &(a, n, prot) in &pieces {
                 let (lo, hi) = (a & !(PAGE - 1), (a + n + PAGE - 1) & !(PAGE - 1));
-                space.protect(lo, hi - lo, Prot::RW)?;
+                space.protect(lo, hi - lo, Prot::RW, &[(lo, hi - lo, prot)])?;
             }
             // SAFETY: mapped guest memory (held `maps`), host-writable now.
             unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
             for &(a, n, prot) in &pieces {
                 let (lo, hi) = (a & !(PAGE - 1), (a + n + PAGE - 1) & !(PAGE - 1));
-                space.protect(lo, hi - lo, prot)?;
+                space.protect(lo, hi - lo, prot, &[(lo, hi - lo, Prot::RW)])?;
             }
         }
         drop(maps);
@@ -528,13 +529,13 @@ impl Engine {
         let span = |a: u64, n: u64| (a & !(PAGE - 1), ((a + n + PAGE - 1) & !(PAGE - 1)) - (a & !(PAGE - 1)));
         for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
             let (lo, size) = span(a, n);
-            space.protect(lo, size, p | Prot::R)?;
+            space.protect(lo, size, p | Prot::R, &[(lo, size, p)])?;
         }
         // SAFETY: mapped (held `maps`) and host-readable now.
         unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
             let (lo, size) = span(a, n);
-            space.protect(lo, size, p)?;
+            space.protect(lo, size, p, &[(lo, size, p | Prot::R)])?;
         }
         Ok(())
     }
@@ -622,7 +623,6 @@ pub(crate) struct VcpuShared {
     /// Guest pages this vCPU has translated code from (a superset: cleared only by a full flush).
     /// An invalidation leaves a vCPU without code in its range alone.
     code_pages: Mutex<std::collections::BTreeSet<u64>>,
-    /// Times another vCPU's invalidation selected this one for unlinking.
     unlinked: AtomicU64,
     /// The host thread inside `run`, if any (a real handle, owned).
     thread: Mutex<Option<crate::host::thread::Thread>>,
@@ -702,7 +702,6 @@ pub struct Stats {
     pub far_transfers: u64,
     /// Blocks dropped because their guest code changed (per-page invalidation).
     pub blocks_invalidated: u64,
-    /// Blocks translated with source checks.
     pub checked_blocks_translated: u64,
     /// Checked code: block-entry checks that found changed source (retranslated before running).
     pub entry_check_mismatches: u64,
@@ -880,6 +879,15 @@ impl Vcpu {
         unsafe { &*(core::ptr::addr_of!((*self.ctx).stop) as *const AtomicU64) }
     }
 
+    /// Leave only `room` more bytes in each code cache, until the next flush. For tests of what a
+    /// full code cache does.
+    #[doc(hidden)]
+    pub fn limit_code_caches(&mut self, room: u64) {
+        for c in &mut self.caches {
+            c.hi = c.hi.min(c.next + room);
+        }
+    }
+
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle { region: self.region.clone(), flag: core::ptr::addr_of!(self.ctx().stop) as u64 }
     }
@@ -1041,20 +1049,18 @@ impl Vcpu {
     fn translate_block(&mut self, pc: u64, mode: Mode, temp: Option<Temp>) -> Result<u64, Exit> {
         let mut retried = false;
         let ci = self.cache_for(pc, mode);
-        // A block from guest-writable code (or reaching into it) checks its own source.
         let page = pc & !(PAGE - 1);
-        let checked = self.engine.is_unprotected_code(page) || self.engine.is_unprotected_code(page + PAGE);
-        if checked {
-            self.stats.checked_blocks_translated += 1;
-        }
-        // Before reading the source: see `Engine::invalidate`. A block stays within its page plus
-        // at most one instruction into the next.
-        {
-            let mut pages = self.shared.code_pages.lock().unwrap();
-            pages.insert(page);
-            pages.insert(page + PAGE);
-        }
         loop {
+            // Before reading the source or its protection, and again after a flush cleared them:
+            // see `Engine::invalidate`. A block stays within its page plus at most one instruction
+            // into the next.
+            {
+                let mut pages = self.shared.code_pages.lock().unwrap();
+                pages.insert(page);
+                pages.insert(page + PAGE);
+            }
+            // A block from guest-writable code (or reaching into it) checks its own source.
+            let checked = self.engine.is_unprotected_code(page) || self.engine.is_unprotected_code(page + PAGE);
             let engine = self.engine.clone();
             let exec = move |a: u64, l: u64| engine.is_executable(a, l);
             let env = Env {
@@ -1073,6 +1079,9 @@ impl Vcpu {
             };
             let host_ip = (self.caches[ci].next + 15) & !15;
             let out = translate::translate(&env, pc, mode, host_ip)?;
+            if checked {
+                self.stats.checked_blocks_translated += 1;
+            }
             let Some(host) = self.caches[ci].alloc(out.code.len(), 16) else {
                 if retried {
                     return Err(Exit::Unsupported { pc, reason: "block larger than the code cache" });
@@ -1760,7 +1769,6 @@ impl Vcpu {
         exit
     }
 
-    /// Turn a captured host fault into a guest exit.
     fn recover_fault(&mut self) -> Exit {
         let c = self.ctx();
         let host_pc = c.fault_host_pc;

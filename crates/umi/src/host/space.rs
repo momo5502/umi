@@ -223,7 +223,7 @@ impl Space {
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
     /// the embedder mapped into the guest as it is (`Engine::map_external`).
-    pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
+    pub fn protect(&self, addr: u64, size: u64, prot: Prot, _before: &[(u64, u64, Prot)]) -> Result<(), MemError> {
         // VirtualProtect can't span allocations, and the range can cover several: the engine's
         // reservations, and memory outside them that may be several adjacent allocations.
         let end = addr + size;
@@ -256,42 +256,46 @@ impl Space {
         Ok(())
     }
 
-    /// Release what is left in the ranges `disown` handed over that overlap `[addr, addr+size)`:
-    /// the embedder says its mapping there is gone. Every reservation lying wholly in such a range
-    /// (what a driver keeps after unmapping a placed mapping) is released; committed memory there
-    /// belongs to someone else and stays.
+    /// Release what is left of the handed-over address space in `[addr, addr+size)`: the
+    /// embedder says its mapping there is gone. Every allocation lying wholly in it with nothing
+    /// committed (what a driver keeps after unmapping a placed mapping) is released; anything else
+    /// stays. The rest of a handed range stays handed over.
     pub fn reclaim(&mut self, addr: u64, size: u64) {
         let end = addr + size;
-        let ranges: Vec<(u64, u64)> = self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b, e)).collect();
-        for (b, e) in ranges {
-            self.handed.remove(&b);
-            let mut p = b;
-            while p < e {
-                let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-                if unsafe { VirtualQuery(p as *const _, &mut info, core::mem::size_of_val(&info)) } == 0 {
-                    break;
+        super::release_handed(&mut self.handed, addr, end);
+        let mut p = addr;
+        while p < end {
+            let Some(info) = query(p) else { break };
+            let base = info.AllocationBase as u64;
+            if info.State == MEM_RESERVE && base >= addr {
+                if let Some(alloc_end) = reserved_allocation_end(base) {
+                    if alloc_end <= end {
+                        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+                        p = alloc_end;
+                        continue;
+                    }
                 }
-                let region_end = info.BaseAddress as u64 + info.RegionSize as u64;
-                let base = info.AllocationBase as u64;
-                if info.State == MEM_RESERVE && base >= b && allocation_end(base) <= e {
-                    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
-                }
-                p = region_end;
             }
+            p = info.BaseAddress as u64 + info.RegionSize as u64;
         }
     }
 }
 
-/// End of the host allocation starting at `base`.
-fn allocation_end(base: u64) -> u64 {
+fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+    (unsafe { VirtualQuery(at as *const _, &mut info, core::mem::size_of_val(&info)) } != 0).then_some(info)
+}
+
+/// The end of the allocation at `base` if none of it is committed.
+fn reserved_allocation_end(base: u64) -> Option<u64> {
     let mut p = base;
-    loop {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-        if unsafe { VirtualQuery(p as *const _, &mut info, core::mem::size_of_val(&info)) } == 0 || info.AllocationBase as u64 != base {
-            return p;
+    while let Some(info) = query(p).filter(|i| i.AllocationBase as u64 == base) {
+        if info.State != MEM_RESERVE {
+            return None;
         }
         p = info.BaseAddress as u64 + info.RegionSize as u64;
     }
+    Some(p)
 }
 
 impl Drop for Space {

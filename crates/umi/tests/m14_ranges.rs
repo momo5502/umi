@@ -249,7 +249,6 @@ fn what_a_driver_leaves_of_a_placed_mapping_is_released_once_handed_back() {
     e.reclaim(base, small).unwrap();
     assert!(is_free(base, small as usize));
 
-    // One reservation replaced by two mappings, each leaving its own reservation behind.
     let base = 0x0C60_0000u64;
     e.reserve(base, 2 * size).unwrap();
     free(base, 2 * size as usize);
@@ -261,6 +260,57 @@ fn what_a_driver_leaves_of_a_placed_mapping_is_released_once_handed_back() {
     e.unmap_range(base, 2 * size).unwrap();
     e.reclaim(base, 2 * size).unwrap();
     assert!(is_free(base, size as usize) && is_free(base + size, size as usize));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_allocation_with_committed_memory_stays_when_the_range_comes_back() {
+    use windows_or_linux::*;
+    // The driver's reservation is gone and another allocation took the address before the
+    // embedder handed the range back, committing only part of itself.
+    let e = Engine::new().unwrap();
+    let base = 0x0C90_0000u64;
+    let size = 0x1_0000u64;
+    e.reserve(base, size).unwrap();
+    assert_eq!(replace(base, size as usize), base);
+    e.map_external(base, size, Prot::RW).unwrap();
+    free(base, size as usize);
+    reserve_and_commit_first_page(base, size as usize);
+    e.unmap_range(base, size).unwrap();
+    e.reclaim(base, size).unwrap();
+    unsafe { *(base as *mut u8) = 0x5A };
+    assert_eq!(unsafe { *(base as *const u8) }, 0x5A);
+    free(base, size as usize);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn handing_back_part_of_a_handed_range_leaves_the_rest_the_embedders() {
+    use windows_or_linux::*;
+    // A handed-over range holding two of the embedder's buffers: A on its first page, B (no
+    // access) on the rest. Only A comes back.
+    let e = Engine::new().unwrap();
+    let base = 0x0CA0_0000u64;
+    let size = 0x1_0000u64;
+    e.reserve(base, size).unwrap();
+    assert_eq!(replace(base, size as usize), base);
+    let b = base + PAGE;
+    e.map_external(base, size, Prot::RW).unwrap();
+    e.write(b, &[0x5A]).unwrap();
+    e.protect_range(b, size - PAGE, Prot::NONE).unwrap();
+
+    leave_reserved(base, PAGE as usize);
+    e.unmap_range(base, PAGE).unwrap();
+    e.reclaim(base, PAGE).unwrap();
+    assert!(is_free(base, PAGE as usize));
+    make_readable(b, (size - PAGE) as usize);
+    assert_eq!(unsafe { *(b as *const u8) }, 0x5A);
+
+    // B, gone from the guest but still the embedder's, stays until B comes back.
+    e.unmap_range(b, size - PAGE).unwrap();
+    leave_reserved(b, (size - PAGE) as usize);
+    e.reclaim(b, size - PAGE).unwrap();
+    assert!(is_free(b, (size - PAGE) as usize));
 }
 
 #[test]
@@ -390,6 +440,11 @@ mod windows_or_linux {
 
     pub fn alloc(size: usize) -> u64 {
         unsafe { VirtualAlloc(null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64 }
+    }
+
+    pub fn reserve_and_commit_first_page(addr: u64, size: usize) {
+        assert_eq!(unsafe { VirtualAlloc(addr as *const _, size, MEM_RESERVE, PAGE_NOACCESS) } as u64, addr);
+        assert_eq!(unsafe { VirtualAlloc(addr as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) } as u64, addr);
     }
 
     pub fn make_readable(addr: u64, size: usize) {

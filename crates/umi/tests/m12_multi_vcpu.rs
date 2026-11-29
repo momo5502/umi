@@ -154,13 +154,42 @@ fn an_invalidation_leaves_vcpus_without_code_in_the_range_linked() {
     run(&mut cpu);
     let _peer = Vcpu::new(&engine).unwrap();
 
-    // Data the vCPU has no code on.
     engine.protect_range(base + 0x1_0000, 0x1000, Prot::R).unwrap();
     run(&mut cpu);
     assert_eq!(cpu.stats.unlinked_by_peers, 0);
 
-    // Its code page.
     engine.protect_range(base, 0x1000, Prot::RX).unwrap();
     run(&mut cpu);
     assert_eq!(cpu.stats.unlinked_by_peers, 1);
+}
+
+#[test]
+fn a_block_translated_again_after_a_full_cache_flush_still_sees_code_changes() {
+    let base = 0x0AE4_0000u64;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x2000, Prot::RX).unwrap();
+    engine.map(base + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
+    let block = |value: u32, at: u64| {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(eax, value).unwrap();
+        a.syscall().unwrap();
+        engine.write(at, &a.assemble(at).unwrap()).unwrap();
+    };
+    let run = |cpu: &mut Vcpu, at: u64| {
+        cpu.state_mut().rip = at;
+        cpu.state_mut().gpr[reg::RSP] = base + 0x1_FF00;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        cpu.state().gpr[reg::RAX]
+    };
+    block(1, base);
+    block(2, base + 0x1000);
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    assert_eq!(run(&mut cpu, base), 1);
+    // The second block doesn't fit: translating it flushes and translates it again.
+    cpu.limit_code_caches(0);
+    assert_eq!(run(&mut cpu, base + 0x1000), 2);
+    assert_eq!(cpu.stats.cache_flushes, 1);
+
+    block(3, base + 0x1000);
+    assert_eq!(run(&mut cpu, base + 0x1000), 3);
 }
