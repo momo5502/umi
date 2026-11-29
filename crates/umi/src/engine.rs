@@ -169,10 +169,14 @@ impl Engine {
         space.owned_in(addr, end, |_, _| owned = true);
         // Address space the embedder reserved through the engine and then had something mapped
         // over (a placed driver mapping) becomes the embedder's.
-        if owned && !space.disown(addr, size) {
+        if owned && !space.can_disown(addr, size) {
             return Err(Error::Occupied);
         }
+        // Protect first: a failure leaves the reservations the engine's.
         space.protect(addr, size, prot)?;
+        if owned {
+            space.disown(addr, size);
+        }
         maps.insert(addr, Mapping { size, prot, external: true });
         Ok(())
     }

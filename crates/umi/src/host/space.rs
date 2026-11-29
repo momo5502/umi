@@ -205,16 +205,12 @@ impl Space {
     /// them: something else, such as a driver mapping placed there, owns that address space now.
     /// Fails, changing nothing, if a reservation there holds guest pages or reaches outside it.
     pub fn disown(&mut self, addr: u64, size: u64) -> bool {
-        let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
-        let mut bases = Vec::new();
-        let mut valid = true;
-        self.owned_in(addr, addr + size, |b, e| {
-            valid &= b >= lo && e <= hi;
-            bases.push(b);
-        });
-        if !valid || bases.iter().any(|b| self.res[b].pages != 0) {
+        if !self.can_disown(addr, size) {
             return false;
         }
+        let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
+        let mut bases = Vec::new();
+        self.owned_in(addr, addr + size, |b, _| bases.push(b));
         for b in bases {
             self.res.remove(&b);
         }
@@ -229,6 +225,15 @@ impl Space {
             }
         }
         true
+    }
+
+    /// Whether `disown` would succeed: every reservation there lies inside the range and holds no
+    /// guest pages.
+    pub fn can_disown(&self, addr: u64, size: u64) -> bool {
+        let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
+        let mut valid = true;
+        self.owned_in(addr, addr + size, |b, e| valid &= b >= lo && e <= hi && self.res[&b].pages == 0);
+        valid
     }
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
