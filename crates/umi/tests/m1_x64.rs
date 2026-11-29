@@ -479,8 +479,8 @@ fn system_table_reads_match_native() {
     });
     match g.cpu.run() {
         Exit::Syscall { .. } => {}
-        // A host with UMIP enabled makes them fault, as it does for a native process.
-        Exit::Fault { .. } => return,
+        // A host with UMIP enabled makes them #GP, as it does for a native process.
+        Exit::Fault { fault: Fault::Privileged | Fault::GeneralProtection, .. } => return,
         e => panic!("{e:?}"),
     }
     let mut guest_out = [0u8; 56];
@@ -517,6 +517,7 @@ fn native_exec(code: &[u8]) -> u64 {
         // SAFETY: a fresh RWX allocation, filled before it runs.
         unsafe {
             let p = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 0x40) as *mut u8;
+            assert!(!p.is_null(), "VirtualAlloc");
             core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
             p as u64
         }
@@ -529,6 +530,7 @@ fn native_exec(code: &[u8]) -> u64 {
         // SAFETY: a fresh RWX private mapping, filled before it runs.
         unsafe {
             let p = mmap(core::ptr::null_mut(), 0x1000, 7, 0x02 | 0x20, -1, 0) as *mut u8;
+            assert!(p as isize != -1, "mmap");
             core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
             p as u64
         }
