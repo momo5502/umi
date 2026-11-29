@@ -699,6 +699,16 @@ pub struct Stats {
     pub unlinked_by_peers: u64,
     pub dispatcher_entries: u64,
     pub cache_flushes: u64,
+    /// Flushes because a code cache was full, by cache index (0: the low region).
+    pub full_cache_flushes: [u64; MAX_CACHE_REGIONS],
+    /// Flushes for a policy change (hooks, budget, stoppability).
+    pub policy_flushes: u64,
+    /// Flushes because the segment selectors code was translated with changed.
+    pub selector_flushes: u64,
+    /// Flushes for an invalidation of all code.
+    pub invalidate_all_flushes: u64,
+    /// Bytes each code cache held when it was last flushed.
+    pub flushed_cache_bytes: [u64; MAX_CACHE_REGIONS],
     pub far_transfers: u64,
     /// Blocks dropped because their guest code changed (per-page invalidation).
     pub blocks_invalidated: u64,
@@ -890,6 +900,7 @@ impl Vcpu {
         p.counted = self.budget.is_some() || self.stoppable;
         if p != self.policy {
             self.policy = p;
+            self.stats.policy_flushes += 1;
             self.flush();
         }
     }
@@ -990,7 +1001,8 @@ impl Vcpu {
         self.trap_blocks.clear();
         self.by_host.clear();
         self.sites.clear();
-        for c in &mut self.caches {
+        for (i, c) in self.caches.iter_mut().enumerate() {
+            self.stats.flushed_cache_bytes[i] = c.next - c.lo;
             c.reset();
         }
         self.reset_ibl();
@@ -1077,6 +1089,7 @@ impl Vcpu {
                 if retried {
                     return Err(Exit::Unsupported { pc, reason: "block larger than the code cache" });
                 }
+                self.stats.full_cache_flushes[ci] += 1;
                 self.flush();
                 retried = true;
                 continue;
@@ -1151,6 +1164,7 @@ impl Vcpu {
             core::mem::take(&mut *q)
         };
         if pending.iter().any(Option::is_none) {
+            self.stats.invalidate_all_flushes += 1;
             self.flush();
             return;
         }
@@ -1309,6 +1323,7 @@ impl Vcpu {
             let mut sel = self.state().sel;
             sel[1] = self.cs();
             if sel != self.translated_selectors {
+                self.stats.selector_flushes += 1;
                 self.flush();
                 self.translated_selectors = sel;
             }
