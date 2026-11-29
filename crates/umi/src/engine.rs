@@ -526,7 +526,10 @@ impl Engine {
 const REGION_SIZE: usize = 64 << 20;
 const IBL_ENTRIES: u64 = 1 << 16;
 const STUB_AREA: u64 = 64 << 10;
-const NEAR_REGION_SIZE: usize = 64 << 20;
+/// Reserved, and committed as code is placed: big enough for a large binary's working set, so a full
+/// region (which flushes every translation) stays rare.
+const NEAR_REGION_SIZE: usize = 512 << 20;
+const NEAR_REGION_FALLBACK_SIZE: usize = 64 << 20;
 
 /// A virtual CPU. Not `Send` across a `run`: a vCPU runs on the thread that calls `run`.
 pub struct Vcpu {
@@ -988,12 +991,13 @@ impl Vcpu {
             return i;
         }
         if self.caches.len() < MAX_CACHE_REGIONS {
-            if let Ok(r) = NearRegion::new(pc, NEAR_REGION_SIZE) {
+            // Where the address space near the code is crowded, a smaller region still beats none.
+            if let Some(r) = [NEAR_REGION_SIZE, NEAR_REGION_FALLBACK_SIZE].into_iter().find_map(|size| NearRegion::new(pc, size).ok()) {
                 let (lo, hi) = (r.base, r.base + r.size as u64);
                 let r = Arc::new(r);
                 self.shared.near.lock().unwrap().push(r.clone());
                 self.near.push(r);
-                self.caches.push(Bump::new(lo, hi));
+                self.caches.push(Bump::reserved(lo, hi));
                 let i = self.caches.len() - 1;
                 let c = self.ctx_mut();
                 c.cache_ranges[i] = [lo, hi];

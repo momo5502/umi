@@ -14,7 +14,7 @@ pub const SPILL_SEG: usize = 4;
 
 /// Room for the largest XSAVE area of current CPUs (AMX tile data alone is 8 KiB).
 pub const XSAVE_CAPACITY: usize = 16384;
-pub const MAX_CACHE_REGIONS: usize = 8;
+pub const MAX_CACHE_REGIONS: usize = 32;
 
 #[repr(C, align(64))]
 pub struct Context {

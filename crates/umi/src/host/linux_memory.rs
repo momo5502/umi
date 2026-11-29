@@ -137,6 +137,11 @@ impl Bump {
         Self { lo, hi, next: lo }
     }
 
+    /// Over a `NearRegion`: its private anonymous pages are backed only once touched.
+    pub fn reserved(lo: u64, hi: u64) -> Self {
+        Self::new(lo, hi)
+    }
+
     pub fn alloc(&mut self, size: usize, align: u64) -> Option<u64> {
         let start = (self.next + align - 1) & !(align - 1);
         let end = start.checked_add(size as u64)?;
