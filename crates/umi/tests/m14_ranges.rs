@@ -146,3 +146,16 @@ fn host_accesses_span_adjacent_mappings_and_ignore_guest_protection() {
     // A hole still fails.
     assert!(e.read(base + 2 * PAGE, &mut vec![0u8; 2 * PAGE as usize]).is_err());
 }
+
+#[test]
+fn owned_ranges_list_reservations_in_a_window() {
+    let e = Engine::new().unwrap();
+    let base = 0x0BF0_0000;
+    e.reserve(base, 0x2_0000).unwrap();
+    e.map(base + 0x4_0000, PAGE, Prot::RW).unwrap();
+    let owned = e.owned_ranges(base + 0x1000, base + 0x5_0000);
+    assert_eq!(owned.first().unwrap().0, base);
+    assert!(owned.iter().any(|&(lo, hi)| lo <= base + 0x4_0000 && base + 0x4_1000 <= hi));
+    assert!(owned.iter().all(|&(lo, hi)| lo < base + 0x5_0000 && hi > base + 0x1000));
+    assert!(e.owned_ranges(base + 0x8_0000, base + 0x9_0000).is_empty());
+}

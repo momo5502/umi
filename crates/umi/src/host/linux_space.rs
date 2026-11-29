@@ -98,6 +98,16 @@ impl Space {
             .is_some_and(|(_, &end)| end > base)
     }
 
+    /// The host reservations this space holds that overlap `[lo, hi)`, in address order.
+    pub fn owned_in(&self, lo: u64, hi: u64, mut f: impl FnMut(u64, u64)) {
+        let first = self.res.range(..=lo).next_back().map_or(lo, |(&b, _)| b);
+        for (&b, r) in self.res.range(first..hi) {
+            if b + r.size > lo {
+                f(b, b + r.size);
+            }
+        }
+    }
+
     pub fn owns(&self, addr: u64) -> bool {
         self.res
             .range(..=addr)
