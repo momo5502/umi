@@ -1,5 +1,5 @@
 //! Range-granular memory management (what an OS-level embedder needs): protect/unmap page subranges
-//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0BF0_0000.
+//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0C40_0000.
 
 use iced_x86::code_asm::*;
 use umi::{reg, Access, Engine, Error, Exit, Fault, Prot, Vcpu};
@@ -169,7 +169,6 @@ fn external_memory_is_guest_memory_in_place_and_never_freed() {
     let host = alloc(size);
     e.map_external(host, size as u64, Prot::RW).unwrap();
     e.write(host + 0x10, &[5]).unwrap();
-    // A guest store lands in the embedder's memory.
     let code = 0x0BF8_0000;
     e.map(code, PAGE, Prot::RX).unwrap();
     e.map(code + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
@@ -182,15 +181,12 @@ fn external_memory_is_guest_memory_in_place_and_never_freed() {
     cpu.state_mut().gpr[reg::RSP] = code + 0x1_FF00;
     cpu.state_mut().rip = code;
     assert!(matches!(cpu.run(), Exit::Syscall { .. }));
-    // SAFETY: the test's own allocation.
     assert_eq!(unsafe { *((host + 0x20) as *const u8) }, 9);
     assert_eq!(unsafe { *((host + 0x10) as *const u8) }, 5);
     e.protect_range(host, PAGE, Prot::R).unwrap();
     e.unmap_range(host, size as u64).unwrap();
-    // Still the embedder's: readable after the guest forgot it.
     e.protect_range(host, PAGE, Prot::R).unwrap_err();
     assert_eq!(unsafe { *((host + 0x10) as *const u8) }, 5);
-    // Memory the engine maps can't be claimed as external.
     e.map(0x0BFC_0000, PAGE, Prot::RW).unwrap();
     assert!(matches!(e.map_external(0x0BFC_0000, PAGE, Prot::RW), Err(Error::Occupied)));
 }
@@ -208,53 +204,169 @@ fn reserved_space_mapped_over_by_someone_else_becomes_external() {
     e.reserve(base + size, size).unwrap();
     e.map_external(base, size, Prot::RW).unwrap();
     e.write(base, &[7]).unwrap();
-    // SAFETY: the test's own allocation.
     assert_eq!(unsafe { *(base as *const u8) }, 7);
     assert!(!e.owns(base) && e.owns(base + size));
-    // A reservation holding guest pages stays the engine's.
     e.map(base + size, PAGE, Prot::RW).unwrap();
     assert!(matches!(e.map_external(base + size, size, Prot::RW), Err(Error::Occupied)));
 }
 
+#[test]
+fn a_reservation_mapped_over_comes_back_once_the_mapping_is_unmapped() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let size = 0x1_0000u64;
+    // The driver unmaps its placed mapping but keeps the range reserved
+    // (VK_MEMORY_UNMAP_RESERVE_BIT_EXT), or gives it up entirely.
+    for (base, keep_reserved) in [(0x0C00_0000u64, true), (0x0C10_0000, false)] {
+        e.reserve(base, size).unwrap();
+        assert_eq!(replace(base, size as usize), base);
+        e.map_external(base, size, Prot::RW).unwrap();
+        assert!(!e.owns(base));
+        if keep_reserved {
+            leave_reserved(base, size as usize);
+        } else {
+            free(base, size as usize);
+        }
+        e.unmap_range(base, size).unwrap();
+        assert!(e.owns(base));
+        e.release(base, size);
+        assert!(is_free(base, size as usize));
+    }
+
+    let host = alloc(size as usize);
+    e.map_external(host, size, Prot::RW).unwrap();
+    e.unmap_range(host, size).unwrap();
+    assert!(!e.owns(host));
+    assert!(!is_free(host, size as usize));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_failed_protection_change_leaves_every_allocation_as_it_was() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0C20_0000u64;
+    let half = 0x1_0000usize;
+    // A: committed memory; B right behind it: a read-only view of a section, which can't be made
+    // writable.
+    assert_eq!(commit_at(base, half), base);
+    assert_eq!(read_only_view_at(base + half as u64, half), base + half as u64);
+    e.map_external(base, 2 * half as u64, Prot::R).unwrap();
+    assert!(e.protect_range(base, 2 * half as u64, Prot::RW).is_err());
+    assert_eq!(host_protection(base), PAGE_READONLY);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reservation_replaced_by_two_allocations_can_be_taken_over() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0C30_0000u64;
+    let half = 0x1_0000usize;
+    e.reserve(base, 2 * half as u64).unwrap();
+    free(base, 2 * half);
+    assert_eq!(commit_at(base, half), base);
+    assert_eq!(commit_at(base + half as u64, half), base + half as u64);
+    e.map_external(base, 2 * half as u64, Prot::R).unwrap();
+    assert_eq!(host_protection(base), PAGE_READONLY);
+    assert_eq!(host_protection(base + half as u64), PAGE_READONLY);
+}
+
 #[cfg(windows)]
 mod windows_or_linux {
+    use core::ptr::null;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    pub use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    use windows_sys::Win32::System::Memory::*;
+
     /// Replace the engine's reservation at `addr` with an allocation of our own, behind its back.
     pub fn replace(addr: u64, size: usize) -> u64 {
+        free(addr, 0);
+        commit_at(addr, size)
+    }
+
+    pub fn commit_at(addr: u64, size: usize) -> u64 {
+        unsafe { VirtualAlloc(addr as *const _, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64 }
+    }
+
+    pub fn read_only_view_at(addr: u64, size: usize) -> u64 {
+        // Declared here: windows-sys has it only with the Win32_Security feature.
         extern "system" {
-            fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
-            fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, kind: u32) -> i32;
+            fn CreateFileMappingW(
+                file: windows_sys::Win32::Foundation::HANDLE,
+                attributes: *const core::ffi::c_void,
+                protect: u32,
+                size_high: u32,
+                size_low: u32,
+                name: *const u16,
+            ) -> windows_sys::Win32::Foundation::HANDLE;
         }
-        // SAFETY: frees the engine's page-less reservation (MEM_RELEASE) and commits RW memory in its place.
         unsafe {
-            VirtualFree(addr as *mut _, 0, 0x8000);
-            VirtualAlloc(addr as *mut _, size, 0x3000, 0x04) as u64
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READONLY, 0, size as u32, null());
+            assert!(!section.is_null());
+            MapViewOfFileEx(section, FILE_MAP_READ, 0, 0, size, addr as *const _).Value as u64
         }
     }
 
+    pub fn leave_reserved(addr: u64, size: usize) {
+        free(addr, 0);
+        assert_eq!(unsafe { VirtualAlloc(addr as *const _, size, MEM_RESERVE, PAGE_NOACCESS) } as u64, addr);
+    }
+
+    pub fn free(addr: u64, _size: usize) {
+        assert_ne!(unsafe { VirtualFree(addr as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    fn query(addr: u64) -> MEMORY_BASIC_INFORMATION {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        assert_ne!(unsafe { VirtualQuery(addr as *const _, &mut info, core::mem::size_of_val(&info)) }, 0);
+        info
+    }
+
+    pub fn host_protection(addr: u64) -> u32 {
+        query(addr).Protect
+    }
+
+    pub fn is_free(addr: u64, _size: usize) -> bool {
+        query(addr).State == MEM_FREE
+    }
+
     pub fn alloc(size: usize) -> u64 {
-        extern "system" {
-            fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
-        }
-        // SAFETY: a fresh committed RW allocation.
-        unsafe { VirtualAlloc(core::ptr::null_mut(), size, 0x3000, 0x04) as u64 }
+        unsafe { VirtualAlloc(null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64 }
     }
 }
 
 #[cfg(not(windows))]
 mod windows_or_linux {
+    use core::ptr::null_mut;
+
+    fn map(addr: u64, size: usize, prot: i32, fixed: i32) -> u64 {
+        unsafe { libc::mmap(addr as *mut _, size, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | fixed, -1, 0) as u64 }
+    }
+
     /// Replace the engine's reservation at `addr` with a mapping of our own, behind its back.
     pub fn replace(addr: u64, size: usize) -> u64 {
-        extern "C" {
-            fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut core::ffi::c_void;
+        map(addr, size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_FIXED)
+    }
+
+    pub fn leave_reserved(addr: u64, size: usize) {
+        assert_eq!(map(addr, size, libc::PROT_NONE, libc::MAP_FIXED), addr);
+    }
+
+    pub fn free(addr: u64, size: usize) {
+        assert_eq!(unsafe { libc::munmap(addr as *mut _, size) }, 0);
+    }
+
+    pub fn is_free(addr: u64, size: usize) -> bool {
+        let got = map(addr, size, libc::PROT_NONE, libc::MAP_FIXED_NOREPLACE);
+        if got == libc::MAP_FAILED as u64 {
+            return false;
         }
-        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED.
-        // SAFETY: maps over the engine's page-less reservation, as a placed driver mapping does.
-        unsafe { mmap(addr as *mut _, size, 3, 0x02 | 0x20 | 0x10, -1, 0) as u64 }
+        free(got, size);
+        got == addr
     }
 
     pub fn alloc(size: usize) -> u64 {
-        let layout = std::alloc::Layout::from_size_align(size, 0x1_0000).unwrap();
-        // SAFETY: a fresh, suitably aligned allocation (never freed: the test process ends).
-        unsafe { std::alloc::alloc_zeroed(layout) as u64 }
+        map(null_mut::<u8>() as u64, size, libc::PROT_READ | libc::PROT_WRITE, 0)
     }
 }

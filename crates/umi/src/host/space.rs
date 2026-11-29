@@ -26,6 +26,8 @@ pub struct Space {
     /// Guest address-space reservations (start -> end, granule aligned): their host reservations
     /// stay even with no page committed, so the host can't take the range.
     pins: BTreeMap<u64, u64>,
+    /// Address space `disown` handed to the embedder (start -> end), taken back by `reclaim`.
+    handed: BTreeMap<u64, u64>,
 }
 
 fn last_error() -> u32 {
@@ -33,24 +35,6 @@ fn last_error() -> u32 {
 }
 
 impl Space {
-    /// `[addr, addr+size)` split into the parts inside this space's reservations (true) and outside
-    /// them (false: memory the embedder owns, mapped into the guest as it is).
-    fn segments(&self, addr: u64, size: u64) -> Vec<(u64, u64, bool)> {
-        let end = addr + size;
-        let mut out = Vec::new();
-        let mut p = addr;
-        while p < end {
-            let inside = self.res.range(..=p).next_back().filter(|(&b, r)| p < b + r.size).map(|(&b, r)| b + r.size);
-            let e = match inside {
-                Some(r_end) => end.min(r_end),
-                None => self.res.range(p..).next().map_or(end, |(&b, _)| b.min(end)),
-            };
-            out.push((p, e - p, inside.is_some()));
-            p = e;
-        }
-        out
-    }
-
     /// `[addr, addr+size)` split at reservation boundaries (all of it must be reserved).
     fn chunks(&self, addr: u64, size: u64) -> Vec<(u64, u64)> {
         let end = addr + size;
@@ -212,7 +196,8 @@ impl Space {
         let mut bases = Vec::new();
         self.owned_in(addr, addr + size, |b, _| bases.push(b));
         for b in bases {
-            self.res.remove(&b);
+            let r = self.res.remove(&b).unwrap();
+            self.handed.insert(b, b + r.size);
         }
         let pins: Vec<(u64, u64)> = self.pins.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
         for (b, e) in pins {
@@ -239,27 +224,70 @@ impl Space {
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
     /// the embedder mapped into the guest as it is (`Engine::map_external`).
     pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
-        for (a, n, ours) in self.segments(addr, size) {
-            if ours {
-                super::memory::protect(a, n as usize, prot)?;
-                continue;
+        // VirtualProtect can't span allocations, and the range can cover several: the engine's
+        // reservations, and memory outside them that may be several adjacent allocations.
+        let end = addr + size;
+        let mut regions = Vec::new();
+        let mut allocations: Vec<(u64, u64, u64)> = Vec::new();
+        let mut p = addr;
+        while p < end {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+            if unsafe { VirtualQuery(p as *const _, &mut info, core::mem::size_of_val(&info)) } == 0 {
+                return Err(MemError("VirtualQuery failed", last_error()));
             }
-            // VirtualProtect can't span allocations, and memory outside the reservations can be
-            // several adjacent ones.
-            let end = a + n;
-            let mut p = a;
-            while p < end {
-                // SAFETY: a query of this process's address space.
-                let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-                if unsafe { VirtualQuery(p as *const _, &mut info, core::mem::size_of_val(&info)) } == 0 {
-                    return Err(MemError("VirtualQuery failed", last_error()));
+            let region_end = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
+            let allocation = info.AllocationBase as u64;
+            regions.push((p, region_end - p, info.Protect));
+            match allocations.last_mut() {
+                Some((base, _, e)) if *base == allocation && *e == p => *e = region_end,
+                _ => allocations.push((allocation, p, region_end)),
+            }
+            p = region_end;
+        }
+        for &(_, a, e) in &allocations {
+            if let Err(error) = super::memory::protect(a, (e - a) as usize, prot) {
+                // Leave the range as it was: restore the regions already changed.
+                for &(r, n, old) in regions.iter().take_while(|&&(r, _, _)| r < a) {
+                    let mut previous = 0;
+                    unsafe { VirtualProtect(r as *const _, n as usize, old, &mut previous) };
                 }
-                let region_end = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
-                super::memory::protect(p, (region_end - p) as usize, prot)?;
-                p = region_end;
+                return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// Take back what `disown` handed over inside `[addr, addr+size)` once the embedder's mapping
+    /// there is gone: the reservation the replacing mapping left behind, or the range itself if it
+    /// was freed. Releasing it then frees it. Anything else there stays the embedder's.
+    pub fn reclaim(&mut self, addr: u64, size: u64) {
+        let end = addr + size;
+        let ranges: Vec<(u64, u64)> = self.handed.range(addr..end).filter(|(_, &e)| e <= end).map(|(&b, &e)| (b, e)).collect();
+        for (b, e) in ranges {
+            self.handed.remove(&b);
+            let query = |at: u64| {
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+                let ok = unsafe { VirtualQuery(at as *const _, &mut info, core::mem::size_of_val(&info)) } != 0;
+                ok.then_some(info)
+            };
+            let Some(info) = query(b) else { continue };
+            let size = e - b;
+            let ours = match info.State {
+                MEM_FREE => {
+                    info.RegionSize as u64 >= size
+                        && unsafe { VirtualAlloc(b as *const _, size as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64 == b
+                }
+                MEM_RESERVE => {
+                    info.AllocationBase as u64 == b
+                        && info.RegionSize as u64 == size
+                        && query(e).is_none_or(|next| next.AllocationBase as u64 != b)
+                }
+                _ => false,
+            };
+            if ours {
+                self.res.insert(b, Reservation { size, pages: 0 });
+            }
+        }
     }
 }
 

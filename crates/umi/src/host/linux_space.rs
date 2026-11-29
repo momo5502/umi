@@ -17,6 +17,8 @@ struct Reservation {
 pub struct Space {
     res: BTreeMap<u64, Reservation>,
     pins: BTreeMap<u64, u64>,
+    /// Address space `disown` handed to the embedder (start -> end), taken back by `reclaim`.
+    handed: BTreeMap<u64, u64>,
 }
 
 fn errno() -> u32 {
@@ -25,6 +27,27 @@ fn errno() -> u32 {
 
 fn release(base: u64, size: u64) {
     unsafe { libc::munmap(base as *mut c_void, size as usize) };
+}
+
+/// Whether `[lo, hi)` is covered entirely by inaccessible private anonymous mappings.
+fn only_inaccessible_anonymous(lo: u64, hi: u64) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return false };
+    let mut covered = lo;
+    for line in maps.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else { continue };
+        let Some((start, stop)) = range.split_once('-') else { continue };
+        let (Ok(start), Ok(stop)) = (u64::from_str_radix(start, 16), u64::from_str_radix(stop, 16)) else { continue };
+        if stop <= lo || start >= hi {
+            continue;
+        }
+        let anonymous = fields.nth(3).is_none();
+        if perms != "---p" || !anonymous || start > covered {
+            return false;
+        }
+        covered = covered.max(stop);
+    }
+    covered >= hi
 }
 
 impl Space {
@@ -260,7 +283,8 @@ impl Space {
         let mut bases = Vec::new();
         self.owned_in(addr, addr + size, |b, _| bases.push(b));
         for b in bases {
-            self.res.remove(&b);
+            let r = self.res.remove(&b).unwrap();
+            self.handed.insert(b, b + r.size);
         }
         let pins: Vec<(u64, u64)> = self.pins.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
         for (b, e) in pins {
@@ -282,6 +306,34 @@ impl Space {
         let mut valid = true;
         self.owned_in(addr, addr + size, |b, e| valid &= b >= lo && e <= hi && self.res[&b].pages == 0);
         valid
+    }
+
+    /// Take back what `disown` handed over inside `[addr, addr+size)` once the embedder's mapping
+    /// there is gone: the inaccessible anonymous mapping the replacing mapping left behind, or the
+    /// range itself if it was unmapped. Releasing it then unmaps it. Anything else there stays the
+    /// embedder's.
+    pub fn reclaim(&mut self, addr: u64, size: u64) {
+        let end = addr + size;
+        let ranges: Vec<(u64, u64)> = self.handed.range(addr..end).filter(|(_, &e)| e <= end).map(|(&b, &e)| (b, e)).collect();
+        for (b, e) in ranges {
+            self.handed.remove(&b);
+            let flags = if only_inaccessible_anonymous(b, e) {
+                libc::MAP_FIXED
+            } else {
+                libc::MAP_FIXED_NOREPLACE
+            };
+            let got = unsafe {
+                libc::mmap(b as *mut c_void, (e - b) as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | flags, -1, 0)
+            };
+            if got == libc::MAP_FAILED {
+                continue;
+            }
+            if got as u64 != b {
+                release(got as u64, e - b);
+                continue;
+            }
+            self.res.insert(b, Reservation { size: e - b, pages: 0 });
+        }
     }
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
