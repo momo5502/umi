@@ -278,7 +278,7 @@ fn a_vcpu_sees_code_another_vcpu_patched_once_it_serializes() {
             let mut cpu = Vcpu::new(&engine).unwrap();
             cpu.state_mut().rip = rip;
             cpu.state_mut().gpr[reg::RSP] = stack;
-            cpu.set_budget(Some(4_000_000_000)); // a bound in case a stale translation spins forever
+            cpu.set_budget(Some(1_000_000_000)); // a bound in case a stale translation spins forever
             cpu.run()
         })
     };

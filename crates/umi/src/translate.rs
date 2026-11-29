@@ -195,9 +195,10 @@ struct Em<'a> {
     entry: Option<CodeLabel>,
     /// End of the guest bytes decoded for this block (exclusive).
     source_end: u64,
-    /// The guest bytes the block is decoded from, copied once: `[pc, end of pc's page + 15)` (or to
-    /// the page end if the next page isn't executable). The snapshot of a checked block is taken
-    /// from the same copy, so another vCPU's store can't slip in between decoding and snapshotting.
+    /// Checked blocks: the guest bytes the block is decoded from, copied once: `[pc, end of pc's
+    /// page + 15)` (or to the page end if the next page isn't executable). They become the block's
+    /// snapshot, so another vCPU's store can't slip in between decoding and snapshotting. Other
+    /// blocks decode guest memory in place.
     source: Vec<u8>,
     /// Check-mode source checks: (stub label, resume label, check from, resume pc on failure).
     checks: Vec<(CodeLabel, CodeLabel, u64, u64, bool)>,
@@ -1003,7 +1004,7 @@ fn is_far(ins: &Instruction) -> bool {
 /// (fetch fault, invalid opcode) returns that exit instead of a translation.
 pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output, Exit> {
     let mut em = Em::new(env, mode);
-    if (env.executable)(pc, 1) {
+    if env.checked && (env.executable)(pc, 1) {
         let page_end = (pc & !(PAGE - 1)) + PAGE;
         let end = if (env.executable)(page_end, 1) { page_end + 15 } else { page_end };
         // SAFETY: [pc, end) is executable guest memory, so mapped and host-readable.
@@ -1048,7 +1049,12 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
         let avail = if (env.executable)(page_end, 1) { page_end + 15 - ip } else { page_end - ip };
         let len = avail.min(15) as usize;
-        let bytes = &em.source[(ip - pc) as usize..][..len];
+        let bytes = if em.env.checked {
+            &em.source[(ip - pc) as usize..][..len]
+        } else {
+            // SAFETY: [ip, ip+len) is mapped guest memory (checked above) and host-readable.
+            unsafe { core::slice::from_raw_parts(ip as *const u8, len) }
+        };
         let mut dec = Decoder::with_ip(mode.bitness(), bytes, ip, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() {
@@ -1311,7 +1317,9 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
 
     // Check-mode source checks, now that the block's source extent is known.
     let snapshot = if em.env.checked && em.source_end > block_pc {
-        em.source[..(em.source_end - block_pc) as usize].to_vec()
+        let mut source = core::mem::take(&mut em.source);
+        source.truncate((em.source_end - block_pc) as usize);
+        source
     } else {
         Vec::new()
     };
