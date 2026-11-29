@@ -122,8 +122,8 @@ impl Engine {
 
     /// Make memory the embedder already owns at `[addr, addr+size)` (page aligned) guest memory at
     /// its own address, with `prot`. The engine never frees it: unmapping only forgets it. Address
-    /// space reserved with `reserve` and still without guest pages is handed over to the embedder;
-    /// once the mapping is unmapped, the engine takes back what was left of it.
+    /// space reserved with `reserve` and still without guest pages is handed over to the embedder,
+    /// who gives back what is left of it with `reclaim` once its mapping there is gone.
     /// Fails with `Occupied` if it overlaps a guest mapping or other engine address space.
     pub fn map_external(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
         if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
@@ -148,6 +148,19 @@ impl Engine {
             space.disown(addr, size);
         }
         maps.insert(addr, Mapping { size, prot, external: true });
+        Ok(())
+    }
+
+    /// The embedder's mapping over address space `map_external` took over in `[addr, addr+size)`
+    /// is gone (e.g. a driver unmapped a placed mapping, keeping the range reserved): release what
+    /// is left there. Fails with `Occupied` while a guest mapping is still in the range.
+    pub fn reclaim(&self, addr: u64, size: u64) -> Result<(), Error> {
+        let end = addr.checked_add(size).ok_or(Error::Misaligned)?;
+        let maps = self.maps.read().unwrap();
+        if maps.range(..end).next_back().is_some_and(|(&s, m)| s + m.size > addr) {
+            return Err(Error::Occupied);
+        }
+        self.space.lock().unwrap().reclaim(addr, size);
         Ok(())
     }
 
@@ -215,12 +228,6 @@ impl Engine {
                 maps.remove(&s);
                 if !external {
                     space.unmap(s, n);
-                }
-            }
-            // A handed-over range comes back once no mapping is left in it, however it was unmapped.
-            for (b, e) in space.handed_in(addr, end) {
-                if maps.range(..e).next_back().is_none_or(|(&s, m)| s + m.size <= b) {
-                    space.reclaim(b, e - b);
                 }
             }
         }

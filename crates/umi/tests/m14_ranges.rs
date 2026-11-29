@@ -211,45 +211,90 @@ fn reserved_space_mapped_over_by_someone_else_becomes_external() {
 }
 
 #[test]
-fn a_reservation_mapped_over_comes_back_once_the_mapping_is_unmapped() {
+fn what_a_driver_leaves_of_a_placed_mapping_is_released_once_handed_back() {
     use windows_or_linux::*;
     let e = Engine::new().unwrap();
     let size = 0x1_0000u64;
-    // The driver unmaps its placed mapping but keeps the range reserved
-    // (VK_MEMORY_UNMAP_RESERVE_BIT_EXT), or gives it up entirely.
-    for (base, keep_reserved) in [(0x0C00_0000u64, true), (0x0C10_0000, false)] {
+    // The driver unmaps its placed mapping, keeping the range reserved
+    // (VK_MEMORY_UNMAP_RESERVE_BIT_EXT) or giving it up; the guest forgets the mapping whole or in
+    // pieces; then the embedder hands the range back.
+    for (base, keep_reserved, piecewise) in [(0x0C00_0000u64, true, false), (0x0C10_0000, false, false), (0x0C40_0000, true, true)] {
         e.reserve(base, size).unwrap();
         assert_eq!(replace(base, size as usize), base);
         e.map_external(base, size, Prot::RW).unwrap();
-        assert!(!e.owns(base));
         if keep_reserved {
             leave_reserved(base, size as usize);
         } else {
             free(base, size as usize);
         }
-        e.unmap_range(base, size).unwrap();
-        assert!(e.owns(base));
-        e.release(base, size);
+        assert!(matches!(e.reclaim(base, size), Err(Error::Occupied)), "still mapped");
+        if piecewise {
+            e.unmap_range(base, PAGE).unwrap();
+            e.unmap_range(base + PAGE, size - PAGE).unwrap();
+        } else {
+            e.unmap(base).unwrap();
+        }
+        e.reclaim(base, size).unwrap();
         assert!(is_free(base, size as usize));
     }
 
-    let base = 0x0C40_0000u64;
+    // A mapping smaller than an allocation granule: the driver keeps just its pages reserved.
+    let base = 0x0C50_0000u64;
+    let small = 0x4000u64;
+    e.reserve(base, small).unwrap();
+    assert_eq!(replace(base, small as usize), base);
+    e.map_external(base, small, Prot::RW).unwrap();
+    leave_reserved(base, small as usize);
+    e.unmap_range(base, small).unwrap();
+    e.reclaim(base, small).unwrap();
+    assert!(is_free(base, small as usize));
+
+    // One reservation replaced by two mappings, each leaving its own reservation behind.
+    let base = 0x0C60_0000u64;
+    e.reserve(base, 2 * size).unwrap();
+    free(base, 2 * size as usize);
+    assert_eq!(commit_at(base, size as usize), base);
+    assert_eq!(commit_at(base + size, size as usize), base + size);
+    e.map_external(base, 2 * size, Prot::RW).unwrap();
+    leave_reserved(base, size as usize);
+    leave_reserved(base + size, size as usize);
+    e.unmap_range(base, 2 * size).unwrap();
+    e.reclaim(base, 2 * size).unwrap();
+    assert!(is_free(base, size as usize) && is_free(base + size, size as usize));
+}
+
+#[test]
+fn the_embedders_own_memory_stays_until_it_hands_the_range_back() {
+    use windows_or_linux::*;
+    // Address space reserved through the engine, replaced by the embedder's own buffer and made
+    // inaccessible: forgetting the mapping must not touch the buffer.
+    let e = Engine::new().unwrap();
+    let base = 0x0C70_0000u64;
+    let size = 0x1_0000u64;
     e.reserve(base, size).unwrap();
     assert_eq!(replace(base, size as usize), base);
     e.map_external(base, size, Prot::RW).unwrap();
-    leave_reserved(base, size as usize);
-    e.unmap_range(base, PAGE).unwrap();
-    assert!(!e.owns(base));
-    e.unmap_range(base + PAGE, size - PAGE).unwrap();
-    assert!(e.owns(base));
-    e.release(base, size);
-    assert!(is_free(base, size as usize));
+    e.write(base, &[0x5A]).unwrap();
+    e.protect_range(base, size, Prot::NONE).unwrap();
+    e.unmap_range(base, size).unwrap();
+    make_readable(base, size as usize);
+    assert_eq!(unsafe { *(base as *const u8) }, 0x5A);
+}
 
-    let host = alloc(size as usize);
-    e.map_external(host, size, Prot::RW).unwrap();
-    e.unmap_range(host, size).unwrap();
-    assert!(!e.owns(host));
-    assert!(!is_free(host, size as usize));
+#[cfg(not(windows))]
+#[test]
+fn a_failed_protection_change_leaves_every_area_as_it_was() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0C80_0000u64;
+    let half = 0x1_0000usize;
+    // A: private memory; B right behind it: a shared view of a file opened read-only, which can't
+    // be made writable.
+    assert_eq!(commit_at(base, half), base);
+    assert_eq!(read_only_view_at(base + half as u64, half), base + half as u64);
+    e.map_external(base, 2 * half as u64, Prot::R).unwrap();
+    assert!(e.protect_range(base, 2 * half as u64, Prot::RW).is_err());
+    assert!(!host_writable(base));
 }
 
 #[cfg(windows)]
@@ -346,6 +391,11 @@ mod windows_or_linux {
     pub fn alloc(size: usize) -> u64 {
         unsafe { VirtualAlloc(null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64 }
     }
+
+    pub fn make_readable(addr: u64, size: usize) {
+        let mut old = 0;
+        assert_ne!(unsafe { VirtualProtect(addr as *const _, size, PAGE_READONLY, &mut old) }, 0);
+    }
 }
 
 #[cfg(not(windows))]
@@ -380,5 +430,34 @@ mod windows_or_linux {
 
     pub fn alloc(size: usize) -> u64 {
         map(null_mut::<u8>() as u64, size, libc::PROT_READ | libc::PROT_WRITE, 0)
+    }
+
+    pub fn commit_at(addr: u64, size: usize) -> u64 {
+        map(addr, size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_FIXED_NOREPLACE)
+    }
+
+    pub fn make_readable(addr: u64, size: usize) {
+        assert_eq!(unsafe { libc::mprotect(addr as *mut _, size, libc::PROT_READ) }, 0);
+    }
+
+    pub fn read_only_view_at(addr: u64, size: usize) -> u64 {
+        let path = std::env::temp_dir().join(format!("umi-m14-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; size]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let got = unsafe { libc::mmap(addr as *mut _, size, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE, fd, 0) as u64 };
+        let _ = std::fs::remove_file(&path);
+        got
+    }
+
+    pub fn host_writable(addr: u64) -> bool {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let (range, perms) = (fields.next().unwrap(), fields.next().unwrap());
+            let (start, stop) = range.split_once('-').unwrap();
+            let (start, stop) = (u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(stop, 16).unwrap());
+            (start..stop).contains(&addr) && perms.as_bytes()[1] == b'w'
+        })
     }
 }

@@ -461,7 +461,6 @@ fn rip_relative_lea_of_an_instruction_in_the_same_block() {
     assert_eq!(g.cpu.state().gpr[reg::RAX], 3);
 }
 
-/// smsw, sgdt, sidt, sldt, str into `[base]`: msw @0, gdtr @8, idtr @24, ldtr @40, tr @48.
 fn system_reads(a: &mut CodeAssembler, base: u64) {
     a.mov(rcx, base).unwrap();
     a.smsw(word_ptr(rcx)).unwrap();
@@ -507,32 +506,20 @@ fn system_table_reads_match_native() {
     }
 }
 
-/// Copy `code` into fresh executable memory of this process.
 fn native_exec(code: &[u8]) -> u64 {
     #[cfg(windows)]
-    {
-        extern "system" {
-            fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
-        }
-        // SAFETY: a fresh RWX allocation, filled before it runs.
-        unsafe {
-            let p = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 0x40) as *mut u8;
-            assert!(!p.is_null(), "VirtualAlloc");
-            core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
-            p as u64
-        }
-    }
+    let p = {
+        use windows_sys::Win32::System::Memory::*;
+        unsafe { VirtualAlloc(core::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8 }
+    };
     #[cfg(not(windows))]
-    {
-        extern "C" {
-            fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut core::ffi::c_void;
-        }
-        // SAFETY: a fresh RWX private mapping, filled before it runs.
-        unsafe {
-            let p = mmap(core::ptr::null_mut(), 0x1000, 7, 0x02 | 0x20, -1, 0) as *mut u8;
-            assert!(p as isize != -1, "mmap");
-            core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
-            p as u64
-        }
-    }
+    let p = {
+        let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        let p = unsafe { libc::mmap(core::ptr::null_mut(), 0x1000, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED, "mmap");
+        p as *mut u8
+    };
+    assert!(!p.is_null(), "VirtualAlloc");
+    unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len()) };
+    p as u64
 }

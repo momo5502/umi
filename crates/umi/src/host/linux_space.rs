@@ -29,10 +29,10 @@ fn release(base: u64, size: u64) {
     unsafe { libc::munmap(base as *mut c_void, size as usize) };
 }
 
-/// Whether `[lo, hi)` is covered entirely by inaccessible private anonymous mappings.
-fn only_inaccessible_anonymous(lo: u64, hi: u64) -> bool {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return false };
-    let mut covered = lo;
+/// The host mappings overlapping `[lo, hi)`, clipped to it: (start, end, protection, private anonymous).
+fn host_areas(lo: u64, hi: u64) -> Vec<(u64, u64, i32, bool)> {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
+    let mut out = Vec::new();
     for line in maps.lines() {
         let mut fields = line.split_ascii_whitespace();
         let (Some(range), Some(perms)) = (fields.next(), fields.next()) else { continue };
@@ -41,13 +41,14 @@ fn only_inaccessible_anonymous(lo: u64, hi: u64) -> bool {
         if stop <= lo || start >= hi {
             continue;
         }
-        let anonymous = fields.nth(3).is_none();
-        if perms != "---p" || !anonymous || start > covered {
-            return false;
-        }
-        covered = covered.max(stop);
+        let p = perms.as_bytes();
+        let prot = (if p[0] == b'r' { libc::PROT_READ } else { 0 })
+            | (if p[1] == b'w' { libc::PROT_WRITE } else { 0 })
+            | (if p[2] == b'x' { libc::PROT_EXEC } else { 0 });
+        let private_anonymous = p[3] == b'p' && fields.nth(3).is_none();
+        out.push((start.max(lo), stop.min(hi), prot, private_anonymous));
     }
-    covered >= hi
+    out
 }
 
 impl Space {
@@ -308,44 +309,35 @@ impl Space {
         valid
     }
 
-    /// The ranges `disown` handed over that overlap `[lo, hi)`.
-    pub fn handed_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
-        self.handed.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect()
-    }
-
-    /// Take back what `disown` handed over inside `[addr, addr+size)` once the embedder's mapping
-    /// there is gone: the inaccessible anonymous mapping the replacing mapping left behind, or the
-    /// range itself if it was unmapped. Releasing it then unmaps it. Anything else there stays the
-    /// embedder's.
+    /// Release what is left in the ranges `disown` handed over that overlap `[addr, addr+size)`:
+    /// the embedder says its mapping there is gone. The inaccessible private anonymous areas there
+    /// (what a driver keeps after unmapping a placed mapping) are unmapped; anything else stays.
     pub fn reclaim(&mut self, addr: u64, size: u64) {
         let end = addr + size;
-        let ranges: Vec<(u64, u64)> = self.handed.range(addr..end).filter(|(_, &e)| e <= end).map(|(&b, &e)| (b, e)).collect();
+        let ranges: Vec<(u64, u64)> = self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b, e)).collect();
         for (b, e) in ranges {
             self.handed.remove(&b);
-            let flags = if only_inaccessible_anonymous(b, e) {
-                libc::MAP_FIXED
-            } else {
-                libc::MAP_FIXED_NOREPLACE
-            };
-            let got = unsafe {
-                libc::mmap(b as *mut c_void, (e - b) as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | flags, -1, 0)
-            };
-            if got == libc::MAP_FAILED {
-                continue;
+            for (s, t, prot, private_anonymous) in host_areas(b, e) {
+                if prot == libc::PROT_NONE && private_anonymous {
+                    release(s, t - s);
+                }
             }
-            if got as u64 != b {
-                release(got as u64, e - b);
-                continue;
-            }
-            self.res.insert(b, Reservation { size: e - b, pages: 0 });
         }
     }
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
     /// the embedder mapped into the guest as it is (`Engine::map_external`).
     pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
+        // mprotect changes the areas of a range one by one and stops at the first it can't change,
+        // without undoing the others.
+        let before = host_areas(addr, addr + size);
         for (a, n, _) in self.segments(addr, size) {
-            super::memory::protect(a, n as usize, prot)?;
+            if let Err(error) = super::memory::protect(a, n as usize, prot) {
+                for &(s, t, old, _) in &before {
+                    unsafe { libc::mprotect(s as *mut c_void, (t - s) as usize, old) };
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
