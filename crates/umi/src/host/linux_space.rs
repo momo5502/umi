@@ -329,15 +329,16 @@ impl Space {
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
     /// the embedder mapped into the guest as it is (`Engine::map_external`).
-    /// `before` holds the protections the engine recorded for the guest mappings in the range;
-    /// the rest of the engine's own reservations there has no access.
-    pub fn protect(&self, addr: u64, size: u64, prot: Prot, before: &[(u64, u64, Prot)]) -> Result<(), MemError> {
+    /// `before` holds the protections the engine recorded for the guest mappings in the range,
+    /// the rest of the engine's own reservations there having no access; without it (taking over
+    /// a reservation something else was mapped over) they are read from the host.
+    pub fn protect(&self, addr: u64, size: u64, prot: Prot, before: Option<&[(u64, u64, Prot)]>) -> Result<(), MemError> {
         // mprotect stops at the first area it can't change without undoing the others, so what a
         // failure leaves changed is restored from these.
         let mut restore: Vec<(u64, u64, i32)> = Vec::new();
         let segments = self.segments(addr, size);
         for &(a, n, owned) in &segments {
-            if owned {
+            if let (true, Some(before)) = (owned, before) {
                 let mut p = a;
                 for &(b, m, old) in before {
                     let (lo, hi) = (b.max(a), (b + m).min(a + n));

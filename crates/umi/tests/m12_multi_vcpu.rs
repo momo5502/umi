@@ -186,7 +186,7 @@ fn a_block_translated_again_after_a_full_cache_flush_still_sees_code_changes() {
     let mut cpu = Vcpu::new(&engine).unwrap();
     assert_eq!(run(&mut cpu, base), 1);
     // The second block doesn't fit: translating it flushes and translates it again.
-    cpu.limit_code_caches(0);
+    cpu.shrink_code_caches(0);
     assert_eq!(run(&mut cpu, base + 0x1000), 2);
     assert_eq!(cpu.stats.cache_flushes, 1);
 

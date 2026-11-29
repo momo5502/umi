@@ -143,7 +143,7 @@ impl Engine {
             return Err(Error::Occupied);
         }
         // Protect first: a failure leaves the reservations the engine's.
-        space.protect(addr, size, prot, &[])?;
+        space.protect(addr, size, prot, None)?;
         if owned {
             space.disown(addr, size);
         }
@@ -168,7 +168,7 @@ impl Engine {
     pub fn protect(&self, addr: u64, prot: Prot) -> Result<(), Error> {
         let mut maps = self.maps.write().unwrap();
         let m = maps.get_mut(&addr).ok_or(Error::NotMapped)?;
-        self.space.lock().unwrap().protect(addr, m.size, prot, &[(addr, m.size, m.prot)])?;
+        self.space.lock().unwrap().protect(addr, m.size, prot, Some(&[(addr, m.size, m.prot)]))?;
         m.prot = prot;
         let size = m.size;
         drop(maps);
@@ -200,7 +200,7 @@ impl Engine {
         Self::split_at(&mut maps, addr);
         Self::split_at(&mut maps, end);
         let before: Vec<_> = maps.range(addr..end).map(|(&a, m)| (a, m.size, m.prot)).collect();
-        self.space.lock().unwrap().protect(addr, size, prot, &before)?;
+        self.space.lock().unwrap().protect(addr, size, prot, Some(&before))?;
         for (_, m) in maps.range_mut(addr..end) {
             m.prot = prot;
         }
@@ -377,13 +377,13 @@ impl Engine {
             let space = self.space.lock().unwrap();
             for &(a, n, prot) in &pieces {
                 let (lo, hi) = (a & !(PAGE - 1), (a + n + PAGE - 1) & !(PAGE - 1));
-                space.protect(lo, hi - lo, Prot::RW, &[(lo, hi - lo, prot)])?;
+                space.protect(lo, hi - lo, Prot::RW, Some(&[(lo, hi - lo, prot)]))?;
             }
             // SAFETY: mapped guest memory (held `maps`), host-writable now.
             unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
             for &(a, n, prot) in &pieces {
                 let (lo, hi) = (a & !(PAGE - 1), (a + n + PAGE - 1) & !(PAGE - 1));
-                space.protect(lo, hi - lo, prot, &[(lo, hi - lo, Prot::RW)])?;
+                space.protect(lo, hi - lo, prot, Some(&[(lo, hi - lo, Prot::RW)]))?;
             }
         }
         drop(maps);
@@ -529,13 +529,13 @@ impl Engine {
         let span = |a: u64, n: u64| (a & !(PAGE - 1), ((a + n + PAGE - 1) & !(PAGE - 1)) - (a & !(PAGE - 1)));
         for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
             let (lo, size) = span(a, n);
-            space.protect(lo, size, p | Prot::R, &[(lo, size, p)])?;
+            space.protect(lo, size, p | Prot::R, Some(&[(lo, size, p)]))?;
         }
         // SAFETY: mapped (held `maps`) and host-readable now.
         unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
             let (lo, size) = span(a, n);
-            space.protect(lo, size, p, &[(lo, size, p | Prot::R)])?;
+            space.protect(lo, size, p, Some(&[(lo, size, p | Prot::R)]))?;
         }
         Ok(())
     }
@@ -879,10 +879,10 @@ impl Vcpu {
         unsafe { &*(core::ptr::addr_of!((*self.ctx).stop) as *const AtomicU64) }
     }
 
-    /// Leave only `room` more bytes in each code cache, until the next flush. For tests of what a
-    /// full code cache does.
+    /// Shrink each code cache to what it holds now plus `room` bytes, for the vCPU's lifetime. For
+    /// tests of what a full code cache does.
     #[doc(hidden)]
-    pub fn limit_code_caches(&mut self, room: u64) {
+    pub fn shrink_code_caches(&mut self, room: u64) {
         for c in &mut self.caches {
             c.hi = c.hi.min(c.next + room);
         }

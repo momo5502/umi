@@ -283,6 +283,55 @@ fn an_allocation_with_committed_memory_stays_when_the_range_comes_back() {
     free(base, size as usize);
 }
 
+#[cfg(windows)]
+#[test]
+fn handing_back_part_of_a_handed_range_releases_only_that_part() {
+    use windows_or_linux::*;
+    // Two reservations handed over in one range, each left by a driver: only the first comes back.
+    // A reservation made there afterwards, and the second one, are never released by handing the
+    // first back again.
+    let e = Engine::new().unwrap();
+    let base = 0x0CB0_0000u64;
+    let size = 0x1_0000u64;
+    e.reserve(base, 2 * size).unwrap();
+    free(base, 2 * size as usize);
+    assert_eq!(commit_at(base, size as usize), base);
+    assert_eq!(commit_at(base + size, size as usize), base + size);
+    e.map_external(base, 2 * size, Prot::RW).unwrap();
+    leave_reserved(base, size as usize);
+    leave_reserved(base + size, size as usize);
+    e.unmap_range(base, size).unwrap();
+    e.reclaim(base, size).unwrap();
+    assert!(is_free(base, size as usize));
+    assert!(!is_free(base + size, size as usize));
+
+    reserve_at(base, size as usize);
+    e.unmap_range(base + size, size).unwrap();
+    e.reclaim(base, size).unwrap();
+    assert!(!is_free(base, size as usize));
+    assert!(!is_free(base + size, size as usize));
+    free(base, size as usize);
+    e.reclaim(base + size, size).unwrap();
+    assert!(is_free(base + size, size as usize));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_failed_takeover_leaves_what_was_mapped_over_the_reservation_as_it_was() {
+    use windows_or_linux::*;
+    // A reservation replaced by the embedder's private memory and, behind it, a read-only file
+    // view, which can't be made writable.
+    let e = Engine::new().unwrap();
+    let base = 0x0CC0_0000u64;
+    let half = 0x1_0000usize;
+    e.reserve(base, 2 * half as u64).unwrap();
+    assert_eq!(replace(base, half), base);
+    free(base + half as u64, half);
+    assert_eq!(read_only_view_at(base + half as u64, half), base + half as u64);
+    assert!(e.map_external(base, 2 * half as u64, Prot::RW).is_err());
+    assert!(host_writable(base));
+}
+
 #[cfg(not(windows))]
 #[test]
 fn handing_back_part_of_a_handed_range_leaves_the_rest_the_embedders() {
@@ -440,6 +489,10 @@ mod windows_or_linux {
 
     pub fn alloc(size: usize) -> u64 {
         unsafe { VirtualAlloc(null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64 }
+    }
+
+    pub fn reserve_at(addr: u64, size: usize) {
+        assert_eq!(unsafe { VirtualAlloc(addr as *const _, size, MEM_RESERVE, PAGE_NOACCESS) } as u64, addr);
     }
 
     pub fn reserve_and_commit_first_page(addr: u64, size: usize) {
