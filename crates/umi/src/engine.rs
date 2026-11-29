@@ -615,7 +615,7 @@ pub(crate) struct VcpuShared {
     /// Guest pages this vCPU has translated code from (a superset: cleared only by a full flush).
     /// An invalidation leaves a vCPU without code in its range alone.
     code_pages: Mutex<std::collections::BTreeSet<u64>>,
-    /// Times another vCPU's invalidation unlinked this one.
+    /// Times another vCPU's invalidation selected this one for unlinking.
     unlinked: AtomicU64,
     /// The host thread inside `run`, if any (a real handle, owned).
     thread: Mutex<Option<crate::host::thread::Thread>>,
@@ -687,7 +687,8 @@ pub struct Stats {
     pub site_exits: u64,
     /// Exits for a host fault in translated code.
     pub fault_exits: u64,
-    /// Times another vCPU's invalidation unlinked this one (all links restored, IBL reset).
+    /// Times another vCPU's invalidation selected this one for unlinking (all links restored, IBL
+    /// reset). Counted even when this vCPU was idle, which leaves nothing to undo.
     pub unlinked_by_peers: u64,
     pub dispatcher_entries: u64,
     pub cache_flushes: u64,
