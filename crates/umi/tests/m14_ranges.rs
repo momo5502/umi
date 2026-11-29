@@ -549,7 +549,7 @@ mod windows_or_linux {
     }
 
     pub fn read_only_view_at(addr: u64, size: usize) -> u64 {
-        let path = std::env::temp_dir().join(format!("umi-m14-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("umi-m14-{}-{addr:x}", std::process::id()));
         std::fs::write(&path, vec![0u8; size]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
