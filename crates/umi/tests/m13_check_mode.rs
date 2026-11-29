@@ -1,6 +1,5 @@
-//! Check mode (single-vCPU): pages that take SMC faults too often stay writable and their blocks
-//! check their own source bytes instead. Ranges 0x0A00_0000..0x0A70_0000 (below m6's 0x0A00_0000
-//! code page: this file uses 0x0A10_0000 and up).
+//! Checked code: blocks from guest-writable code check their own source bytes instead of the page
+//! being write-protected. Ranges 0x0A10_0000..0x0A80_0000 (m6's code page is at 0x0A00_0000).
 
 use iced_x86::code_asm::*;
 use iced_x86::BlockEncoderOptions;
@@ -64,8 +63,7 @@ fn hot_jit_page_stops_faulting_and_stays_exact() {
     assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
     assert_eq!(g.cpu.state().gpr[reg::RBX], (0..300u64).sum::<u64>());
     let s = g.cpu.stats;
-    assert_eq!(s.check_pages_entered, 1, "{s:?}");
-    assert!(s.smc_invalidations < 20, "SMC faults stop once the page is in check mode: {s:?}");
+    assert!(s.checked_blocks_translated > 0, "{s:?}");
     assert!(s.entry_check_mismatches >= 250, "every rewrite is caught by an entry check: {s:?}");
 }
 
@@ -84,7 +82,7 @@ fn exact_budget_in_check_mode() {
     g.cpu.set_budget(Some(total - 1));
     assert_eq!(g.cpu.run(), Exit::BudgetExhausted);
     assert_eq!(g.cpu.state().rip, g.base + 0x27, "stopped exactly at the final syscall");
-    assert!(g.cpu.stats.check_pages_entered == 1);
+    assert!(g.cpu.stats.checked_blocks_translated > 0);
 }
 
 #[test]
@@ -92,7 +90,7 @@ fn a_store_into_the_rest_of_the_current_block_side_exits() {
     let mut g = guest(0x0A30_0000, 64);
     jit_loop(&g, 50); // heat the JIT page into check mode
     assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
-    assert_eq!(g.cpu.stats.check_pages_entered, 1);
+    assert!(g.cpu.stats.checked_blocks_translated > 0);
     // A block on the check page that patches its own next instruction, then runs it.
     let f = g.base + 0x1000;
     let ls = put(&g, f + 0x100, 64, |a| {
@@ -171,21 +169,147 @@ fn block_ending_at_a_page_boundary_checks_exactly_its_bytes() {
 }
 
 #[test]
-fn a_second_vcpu_forces_fault_mode() {
+fn a_store_into_writable_code_leaves_the_stack_below_rsp_alone() {
+    // A store into code on a writable page must not fault on the host: the host's exception
+    // dispatch would write its frame below the guest's stack pointer, over data kept there.
     let mut g = guest(0x0A60_0000, 64);
-    jit_loop(&g, 50);
+    let f = g.base + 0x1000;
+    put(&g, f, 64, |a| {
+        a.mov(rax, 0x1122_3344_5566_7788u64).unwrap();
+        a.mov(qword_ptr(rsp - 0x600), rax).unwrap();
+        a.mov(byte_ptr(rcx + 0x800), 0x90).unwrap();
+        a.mov(rax, qword_ptr(rsp - 0x600)).unwrap();
+        a.ret().unwrap();
+        vec![]
+    });
+    put(&g, g.base, 64, |a| {
+        let mut top = a.create_label();
+        a.mov(esi, 5).unwrap();
+        a.xor(ebx, ebx).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.mov(rcx, f).unwrap();
+        a.call(rcx).unwrap();
+        a.mov(rdx, 0x1122_3344_5566_7788u64).unwrap();
+        a.cmp(rax, rdx).unwrap();
+        a.setne(dl).unwrap();
+        a.movzx(edx, dl).unwrap();
+        a.add(ebx, edx).unwrap();
+        a.dec(esi).unwrap();
+        a.jnz(top).unwrap();
+        a.syscall().unwrap();
+        vec![]
+    });
     assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
-    assert_eq!(g.cpu.stats.check_pages_entered, 1);
-    let before = g.engine.check_pages_left();
-    let second = Vcpu::new(&g.engine).unwrap();
-    assert_eq!(g.engine.check_pages_left(), before + 1, "the check page went back to fault mode");
-    // Stores into the JIT page fault (and get counted) again; results stay exact.
-    let smc = g.cpu.stats.smc_invalidations;
-    g.cpu.state_mut().rip = g.base;
-    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
-    assert!(g.cpu.stats.smc_invalidations > smc + 10, "{:?}", g.cpu.stats);
-    assert_eq!(g.cpu.stats.check_pages_entered, 1, "no check mode while two vCPUs exist");
-    drop(second);
+    assert_eq!(g.cpu.state().gpr[reg::RBX], 0, "every call found its value below RSP");
+}
+
+#[test]
+fn a_vcpu_sees_code_another_vcpu_patched_once_it_serializes() {
+    // Cross-modifying code (SDM 8.1.3): vCPU B patches f's immediate and raises a flag; vCPU A waits
+    // for the flag, executes CPUID and calls f, which must return the new immediate.
+    const ROUNDS: u32 = 200;
+    let base = 0x0A70_0000u64;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x2000, Prot::RX).unwrap();
+    let f = base + 0x2000;
+    engine.map(f, 0x1000, Prot::RWX).unwrap();
+    let data = base + 0x1_0000;
+    engine.map(data, 0x1_0000, Prot::RW).unwrap();
+    let (flag, ack, results) = (data, data + 4, data + 0x100);
+    engine.write(f, &[0xB8, 0, 0, 0, 0, 0xC3]).unwrap(); // mov eax, imm32 ; ret
+
+    let assemble = |at: u64, build: &dyn Fn(&mut CodeAssembler)| {
+        let mut a = CodeAssembler::new(64).unwrap();
+        build(&mut a);
+        engine.write(at, &a.assemble(at).unwrap()).unwrap();
+    };
+    let reader = base;
+    assemble(reader, &|a| {
+        let (mut top, mut wait, mut done) = (a.create_label(), a.create_label(), a.create_label());
+        a.mov(rax, f).unwrap();
+        a.call(rax).unwrap(); // translate f before the first patch
+        a.xor(esi, esi).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.inc(esi).unwrap();
+        a.cmp(esi, ROUNDS + 1).unwrap();
+        a.je(done).unwrap();
+        a.set_label(&mut wait).unwrap();
+        a.mov(rdi, flag).unwrap();
+        a.mov(eax, dword_ptr(rdi)).unwrap();
+        a.cmp(eax, esi).unwrap();
+        a.jne(wait).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.cpuid().unwrap();
+        a.mov(rax, f).unwrap();
+        a.call(rax).unwrap();
+        a.mov(rdi, results).unwrap();
+        a.mov(dword_ptr(rdi + rsi * 4), eax).unwrap();
+        a.mov(rdi, ack).unwrap();
+        a.mov(dword_ptr(rdi), esi).unwrap();
+        a.jmp(top).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.syscall().unwrap();
+    });
+    let writer = base + 0x1000;
+    assemble(writer, &|a| {
+        let (mut top, mut wait, mut done) = (a.create_label(), a.create_label(), a.create_label());
+        a.xor(esi, esi).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.inc(esi).unwrap();
+        a.cmp(esi, ROUNDS + 1).unwrap();
+        a.je(done).unwrap();
+        a.mov(rdi, f + 1).unwrap();
+        a.mov(dword_ptr(rdi), esi).unwrap();
+        a.mov(rdi, flag).unwrap();
+        a.mov(dword_ptr(rdi), esi).unwrap();
+        a.set_label(&mut wait).unwrap();
+        a.mov(rdi, ack).unwrap();
+        a.mov(eax, dword_ptr(rdi)).unwrap();
+        a.cmp(eax, esi).unwrap();
+        a.jne(wait).unwrap();
+        a.jmp(top).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.syscall().unwrap();
+    });
+
+    let run = |rip: u64, stack: u64| {
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            let mut cpu = Vcpu::new(&engine).unwrap();
+            cpu.state_mut().rip = rip;
+            cpu.state_mut().gpr[reg::RSP] = stack;
+            cpu.set_budget(Some(4_000_000_000)); // a bound in case a stale translation spins forever
+            cpu.run()
+        })
+    };
+    let a = run(reader, data + 0x8000);
+    let b = run(writer, data + 0xC000);
+    assert!(matches!(a.join().unwrap(), Exit::Syscall { .. }));
+    assert!(matches!(b.join().unwrap(), Exit::Syscall { .. }));
+    let mut out = vec![0u8; (ROUNDS as usize + 1) * 4];
+    engine.read(results, &mut out).unwrap();
+    for round in 1..=ROUNDS {
+        let i = round as usize * 4;
+        assert_eq!(u32::from_le_bytes(out[i..i + 4].try_into().unwrap()), round, "round {round}");
+    }
+}
+
+#[test]
+fn a_source_check_chunk_of_0x8000_0000_encodes() {
+    // Seven NOPs, `add eax, 0x8000_0000`, then the syscall: the source check compares the immediate
+    // as a 4-byte chunk of exactly 0x8000_0000 (x64: after one 8-byte chunk; x86: the third).
+    for (base, bits) in [(0x0A74_0000u64, 64u32), (0x0A78_0000, 32)] {
+        let mut g = guest(base, bits);
+        let f = g.base + 0x1000;
+        let mut code = vec![0x90; 7];
+        code.extend_from_slice(&[0x05, 0, 0, 0, 0x80]);
+        code.extend_from_slice(if bits == 64 { &[0x0F, 0x05] } else { &[0x0F, 0x34] });
+        g.engine.write(f, &code).unwrap();
+        g.cpu.state_mut().rip = f;
+        g.cpu.state_mut().gpr[reg::RAX] = 1;
+        assert!(matches!(g.cpu.run(), Exit::Syscall { .. }), "{bits}-bit");
+        assert_eq!(g.cpu.state().gpr[reg::RAX] as u32, 0x8000_0001, "{bits}-bit");
+    }
 }
 
 #[test]
@@ -210,6 +334,5 @@ fn x86_check_mode() {
     g.engine.write(f, &[0xB8, 0, 0, 0, 0, 0xC3]).unwrap();
     assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
     assert_eq!(g.cpu.state().gpr[reg::RBX] as u32, (0..200u32).sum::<u32>());
-    assert_eq!(g.cpu.stats.check_pages_entered, 1);
-    assert!(g.cpu.stats.smc_invalidations < 20, "{:?}", g.cpu.stats);
+    assert!(g.cpu.stats.checked_blocks_translated > 0);
 }

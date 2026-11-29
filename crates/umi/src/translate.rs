@@ -90,7 +90,7 @@ pub struct Block {
     pub dead: bool,
     /// End of the guest bytes it was translated from (exclusive; 0 = none, e.g. a hook-only block).
     pub source_end: u64,
-    /// Check mode: the source bytes as translated (empty otherwise).
+    /// Checked code: the source bytes as translated (empty otherwise).
     pub snapshot: Vec<u8>,
     /// Guest instructions of the block in order (what a counted block charges at entry).
     pub guest_pcs: Vec<u64>,
@@ -124,7 +124,7 @@ pub struct Env<'a> {
     pub skip_hook_at: Option<u64>,
     /// Instruction limit for this block (MAX_BLOCK_INSNS, or less for a budget tail).
     pub max_insns: usize,
-    /// Check mode: the block's source page is writable without protection, so the block checks its
+    /// Checked code: the block's source page is writable without protection, so the block checks its
     /// source bytes against a snapshot at entry and after every store it makes.
     pub checked: bool,
     /// Guest selector values (CS included) baked into translated selector reads; any change
@@ -170,7 +170,7 @@ pub struct Output {
     pub entry_offset: u32,
     /// End of the guest source bytes the block was translated from (exclusive; 0 = none).
     pub source_end: u64,
-    /// Check mode: the source bytes `[pc, source_end)` as translated.
+    /// Checked code: the source bytes `[pc, source_end)` as translated.
     pub snapshot: Vec<u8>,
     /// The block contains an instruction that `Policy::traps` can select.
     pub trappable: bool,
@@ -195,6 +195,10 @@ struct Em<'a> {
     entry: Option<CodeLabel>,
     /// End of the guest bytes decoded for this block (exclusive).
     source_end: u64,
+    /// The guest bytes the block is decoded from, copied once: `[pc, end of pc's page + 15)` (or to
+    /// the page end if the next page isn't executable). The snapshot of a checked block is taken
+    /// from the same copy, so another vCPU's store can't slip in between decoding and snapshotting.
+    source: Vec<u8>,
     /// Check-mode source checks: (stub label, resume label, check from, resume pc on failure).
     checks: Vec<(CodeLabel, CodeLabel, u64, u64, bool)>,
     /// The block contains an instruction `Policy::traps` can select (so trap changes affect it).
@@ -214,6 +218,7 @@ impl<'a> Em<'a> {
             consts: Vec::new(),
             entry: None,
             source_end: 0,
+            source: Vec::new(),
             checks: Vec::new(),
             trappable: false,
         }
@@ -621,8 +626,10 @@ impl<'a> Em<'a> {
                             a.lea(rcx, qword_ptr(rcx + rax)).unwrap();
                         }
                         4 => {
+                            // Adding the wrapped negation: subtracting 0x8000_0000 would need a
+                            // displacement of 2^31. The 32-bit LEA wraps either way.
                             a.mov(ecx, m(4)).unwrap();
-                            a.lea(ecx, ptr(rcx - (v as u32) as i32)).unwrap();
+                            a.lea(ecx, ptr(rcx + (v as u32).wrapping_neg() as i32)).unwrap();
                         }
                         2 => {
                             a.movzx(ecx, m(2)).unwrap();
@@ -641,7 +648,7 @@ impl<'a> Em<'a> {
                         2 => a.movzx(ecx, word_ptr(a32)).unwrap(),
                         _ => a.movzx(ecx, byte_ptr(a32)).unwrap(),
                     }
-                    a.lea(ecx, ptr(ecx - (v as u32) as i32)).unwrap();
+                    a.lea(ecx, ptr(ecx + (v as u32).wrapping_neg() as i32)).unwrap();
                     a.jecxz(ok).unwrap();
                 }
                 a.jmp(fail).unwrap();
@@ -687,7 +694,7 @@ impl<'a> Em<'a> {
         });
     }
 
-    /// Check mode: jump to a stub (emitted in `finish`, once the block's extent is known) that
+    /// Checked code: jump to a stub (emitted in `finish`, once the block's extent is known) that
     /// compares the guest bytes `[from, source_end)` with the snapshot, and continue here.
     fn check_point(&mut self, pc: u64, from: u64) {
         let stub = self.a.create_label();
@@ -996,6 +1003,12 @@ fn is_far(ins: &Instruction) -> bool {
 /// (fetch fault, invalid opcode) returns that exit instead of a translation.
 pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output, Exit> {
     let mut em = Em::new(env, mode);
+    if (env.executable)(pc, 1) {
+        let page_end = (pc & !(PAGE - 1)) + PAGE;
+        let end = if (env.executable)(page_end, 1) { page_end + 15 } else { page_end };
+        // SAFETY: [pc, end) is executable guest memory, so mapped and host-readable.
+        em.source = unsafe { core::slice::from_raw_parts(pc as *const u8, (end - pc) as usize) }.to_vec();
+    }
     let entry = em.ibl_entry(pc);
     em.entry = Some(entry);
     let policy = env.policy;
@@ -1035,8 +1048,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
         let avail = if (env.executable)(page_end, 1) { page_end + 15 - ip } else { page_end - ip };
         let len = avail.min(15) as usize;
-        // SAFETY: [ip, ip+len) is mapped guest memory (checked above) and host-readable.
-        let bytes = unsafe { core::slice::from_raw_parts(ip as *const u8, len) };
+        let bytes = &em.source[(ip - pc) as usize..][..len];
         let mut dec = Decoder::with_ip(mode.bitness(), bytes, ip, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() {
@@ -1192,7 +1204,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                 } else {
                     em.op(ip, 0, |a| a.add_instruction(unanchored(&ins)).unwrap());
                 }
-                // Check mode: a store may have changed the rest of this block's source.
+                // Checked code: a store may have changed the rest of this block's source.
                 if env.checked && writes_memory(&ins) {
                     em.check_point(ip, next);
                 }
@@ -1299,8 +1311,7 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
 
     // Check-mode source checks, now that the block's source extent is known.
     let snapshot = if em.env.checked && em.source_end > block_pc {
-        // SAFETY: exactly the guest bytes this block was decoded from.
-        unsafe { core::slice::from_raw_parts(block_pc as *const u8, (em.source_end - block_pc) as usize) }.to_vec()
+        em.source[..(em.source_end - block_pc) as usize].to_vec()
     } else {
         Vec::new()
     };

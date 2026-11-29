@@ -161,15 +161,35 @@ recovery metadata (§10).
 
 ## 8. Self-modifying code
 
-**Implemented:**
-- A guest page that is both writable and executable gets host-write-protected *before* the translator
-  reads it (so a concurrent store can't slip in between decode and protect).
-- A guest store to such a page faults in cache code. The fault handler opens the page's SMC write
-  window (below): it drops every translation of the page on all vCPUs while the page is still
-  protected, then restores its host protection. The store is re-executed from a one-instruction
-  translation that doesn't re-protect the page. Once it has retired (or `run` exits for any other
-  reason, e.g. a partial REP that faults later), the window closes and the page's range is queued
-  on every vCPU again.
+**Checked code.** Code on a page the guest may both write and execute is translated with source
+checks; such pages are never write-protected. A host fault in guest code makes the host's exception
+dispatch write its frame below the guest's stack pointer (umi runs translated code on the guest's
+stack), and real hardware never faults on a permitted store: a write-protection scheme would
+overwrite data the guest keeps below RSP (obfuscated code does). Code on pages the guest can't write
+needs no checks: only Engine::write/protect/unmap can change it, and they invalidate.
+
+A checked block is decoded from one copy of its source bytes (its page plus up to 15 bytes into the
+next) and keeps a snapshot of the bytes it was decoded from, taken from the same copy, so a store by
+another vCPU can't land between decoding and snapshotting:
+- **At entry** it compares the snapshot (flags-free: `mov rcx,[src]`, `mov rax,-imm`, `lea rcx,[rcx+rax]`,
+  `jrcxz`, RAX/RCX spilled; exact-width tails, nothing past the source is read). On a mismatch the
+  block's bytes are invalidated and execution resumes at the block start.
+- **After every store** (explicit or implicit: push, call, REP, ...) it compares the rest of its
+  source, and on a mismatch resumes at the next instruction after dropping the block, so a block never
+  runs instructions it has just rewritten. The unexecuted rest of a counted block is refunded, and
+  under single-step the retired store completes the step (an entry mismatch never does: nothing ran,
+  so it just retranslates). Entry mismatches, post-store exits and fault rechecks are counted apart.
+- **On a fault exit** (a store that faulted after partially retiring, e.g. a REP), the source is
+  compared again before the fault is delivered.
+- **After CPUID and SERIALIZE** a checked block ends, so what follows passes a fresh entry check.
+
+**Several vCPUs.** The post-store check sees only the vCPU's own stores. A store by another vCPU into
+code a vCPU is already running is cross-modifying code: the architecture lets the executing processor
+keep running the old bytes until it serializes (SDM 8.1.3), and the next block entry, at the latest
+the one after CPUID or SERIALIZE, compares the new bytes. So checked code is the same with any number
+of vCPUs.
+
+**Implemented besides:**
 - **Per-page invalidation:** each vCPU drains its queue at dispatcher entry and drops only the blocks
   whose decoded source bytes lie on the changed pages: out of the lookup table, out of the IBL table,
   and every link into them restored to its dispatcher stub. Dead code stays in memory until a full
@@ -182,52 +202,18 @@ recovery metadata (§10).
   left its cache. A vCPU entering its cache first sets `in_cache` and then re-checks its pending
   flag (both SeqCst), so it either sees the queued work or is seen and waited for. Leaving the cache
   takes no lock, so waiting under the engine-wide invalidation lock can't deadlock, and a vCPU in
-  its dispatcher (e.g. another writer) is never waited for. Idle vCPUs are not touched: they drain
-  their queue before entering. A store whose protection another vCPU removed meanwhile is retried
-  instead of being reported as a fault.
+  its dispatcher is never waited for. Idle vCPUs are not touched: they drain their queue before
+  entering.
 - **Host access locking:** raw accesses to guest memory (Engine::read/write, emulated loads/stores)
   hold the mapping table across the access, and protection changes happen under one lock (order:
-  maps, code pages, reservations), so concurrent unmap/protect/tracking can't pull memory from under
-  a copy. Emulated accesses may straddle adjacent mappings (checked piece by piece, all-or-nothing).
-
-**SMC write window.** A store that faults on a protected code page opens a window on that page:
-translations made from it during the window check their own source, like check-mode blocks. All its
-existing (unchecked) translations are dropped on every vCPU, and running peers are waited for, while
-the page is *still protected*. Only then is it made writable for the retried store. A second writer
-that slips in through the open window, and publishes, can only reach checked code. The window closes
-(with another invalidation) once the retried store retired. Checked blocks also end after CPUID and
-SERIALIZE, the instructions another core uses to synchronize with cross-modified code (SDM 8.1.3).
-
-**Check mode** (single-vCPU engines only). A page that takes `CHECK_MODE_THRESHOLD` SMC faults
-within `CHECK_MODE_WINDOW` (100 ms; slower writes never add up) stays writable instead of being re-protected, so JIT-style code that keeps patching it no longer faults.
-Blocks translated from such a page (or reaching into one) carry a byte snapshot of their source:
-- **At entry** they compare it (flags-free: `mov rcx,[src]`, `mov rax,-imm`, `lea rcx,[rcx+rax]`,
-  `jrcxz`, RAX/RCX spilled; exact-width tails, nothing past the source is read). On a mismatch the
-  block's bytes are invalidated and execution resumes at the block start.
-- **After every store** (explicit or implicit: push, call, REP, ...) they compare the rest of their
-  source, and on a mismatch resume at the next instruction after dropping the block, so a block never
-  runs instructions it has just rewritten. The unexecuted rest of a counted block is refunded, and
-  under single-step the retired store completes the step (an entry mismatch never does: nothing ran,
-  so it just retranslates). Entry mismatches, post-store exits and fault rechecks are counted apart.
-- SMC hit counts are windowed, kept only while the engine has one vCPU, saturate, are pruned once
-  the table is large, and are dropped for ranges
-  that are protected or unmapped (and when check mode is left), so history never carries across.
-- **On a fault exit** from a checked block (a store that faulted after partially retiring, e.g. a
-  REP), the source is compared again before the fault is delivered.
-
-The per-store check only sees this vCPU's stores, which is why check mode is single-vCPU: registering
-a second vCPU (serialized with entering check mode under one lock) first moves every check page back to
-fault mode and invalidates its translations, before the new vCPU can run. protect/unmap also drop a
-page's check state. `Engine::write` stays synchronously coherent (it invalidates as before).
+  maps, reservations), so concurrent unmap/protect can't pull memory from under a copy. Emulated
+  accesses may straddle adjacent mappings (checked piece by piece, all-or-nothing).
 
 **Still open:**
-- Check mode with several vCPUs: every store that may reach a check page would need a post-retirement
-  dirty exit plus peer quiescence, not just stores from checked blocks.
-- Leaving check mode after a quiet period (today a page stays in check mode until a second vCPU,
-  protect or unmap).
 - Dead blocks are reclaimed only by a full flush.
-- **Writes the engine cannot observe** (host aliases, other mappings, embedder pointers): the writer
-  must call `Engine::write`, or otherwise get the range invalidated, before the code runs again.
+- **Writes the engine cannot observe** (host aliases, other mappings, embedder pointers) into code on
+  pages the guest can't write: the writer must call `Engine::write`, or otherwise get the range
+  invalidated, before the code runs again.
 
 ## 9. x86-32 and mixed bitness
 
