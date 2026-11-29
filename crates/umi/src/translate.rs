@@ -529,7 +529,7 @@ impl<'a> Em<'a> {
     fn rep_step(&mut self, ins: &Instruction) {
         let pc = ins.ip();
         let next = ins.next_ip();
-        let mut one = *ins;
+        let mut one = unanchored(ins);
         one.set_has_rep_prefix(false);
         one.set_has_repe_prefix(false);
         one.set_has_repne_prefix(false);
@@ -735,7 +735,7 @@ impl<'a> Em<'a> {
         let base_idx = (base != Register::None).then(|| base.full_register().number());
         let (spill, segbase) = (self.slot(SPILL_SEG), self.word(self.env.ctx + seg_off));
         let x64 = self.x64();
-        let mut m = *ins;
+        let mut m = unanchored(ins);
         // The moffs forms (mov al/ax/eax/rax <-> [abs]) can't take a base: use the ModRM forms,
         // which have the same operand order.
         let modrm = match m.code() {
@@ -884,6 +884,17 @@ const GPR32: [Register; 8] = [Register::EAX, Register::ECX, Register::EDX, Regis
 const ASM64: [AsmRegister64; 16] = [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15];
 const ASM32: [AsmRegister32; 8] = [eax, ecx, edx, ebx, esp, ebp, esi, edi];
 
+/// A guest instruction to hand to the assembler, without its guest IP. The block encoder treats an
+/// IP-relative target that equals the IP of an instruction in the same block as a reference to that
+/// instruction and moves it along to the instruction's new address: a guest `lea r, [rip+d]` naming
+/// one of the block's own instructions would then yield a code cache address. The target itself is
+/// kept: for an IP-relative operand the decoder stores the absolute address.
+fn unanchored(ins: &Instruction) -> Instruction {
+    let mut i = *ins;
+    i.set_ip(0);
+    i
+}
+
 /// The effective segment of an instruction's memory operand.
 fn seg_of(ins: &Instruction) -> Register {
     if ins.segment_prefix() != Register::None {
@@ -946,8 +957,10 @@ fn unsupported_reason(ins: &Instruction) -> Option<&'static str> {
     }
     match ins.mnemonic() {
         Swapgs | Lfs | Lgs | Lss | Les | Lds => Some("segment base/selector instruction"),
-        // These read the *host's* descriptor tables and system registers.
-        Lar | Lsl | Verr | Verw | Sgdt | Sidt | Sldt | Str | Smsw => Some("descriptor-table / system-register instruction"),
+        // These interpret selectors through the *host's* descriptor tables. SGDT, SIDT, SLDT, STR
+        // and SMSW run natively: a native process sees the same values, unless the host's UMIP
+        // makes them fault, as it would for that process.
+        Lar | Lsl | Verr | Verw => Some("descriptor-table instruction"),
         Xbegin | Xabort | Xend => Some("transactional memory"),
         Enclu | Enclv => Some("SGX"),
         _ => None,
@@ -1120,7 +1133,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                     a.fldenv(ptr(scratch as u32 + 512)).unwrap();
                 }
             });
-            em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
+            em.op(ip, 0, |a| a.add_instruction(unanchored(&ins)).unwrap());
             em.site(ip, SiteKind::FipFixup { ins });
             break;
         }
@@ -1177,7 +1190,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                         break;
                     }
                 } else {
-                    em.op(ip, 0, |a| a.add_instruction(ins).unwrap());
+                    em.op(ip, 0, |a| a.add_instruction(unanchored(&ins)).unwrap());
                 }
                 // Check mode: a store may have changed the rest of this block's source.
                 if env.checked && writes_memory(&ins) {

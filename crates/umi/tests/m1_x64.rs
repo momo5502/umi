@@ -441,3 +441,96 @@ fn unusual_loop_is_reported_after_prior_instructions_retire() {
     assert_eq!(g.cpu.state().gpr[reg::RAX], 1);
     assert_eq!(g.cpu.state().rip, g.code + 3);
 }
+
+#[test]
+fn rip_relative_lea_of_an_instruction_in_the_same_block() {
+    // The address of the block's own first instruction, as obfuscated code takes it: the result
+    // is the guest address, not where the translation of that instruction lives.
+    let mut g = guest_l(0x0200_0000, |a, _| {
+        let mut first = a.create_label();
+        a.set_label(&mut first).unwrap();
+        a.mov(eax, 1).unwrap();
+        a.add(eax, 2).unwrap();
+        a.lea(rdx, qword_ptr(first)).unwrap();
+        a.syscall().unwrap();
+        vec![first]
+    });
+    expect_syscall(&mut g);
+    assert_eq!(g.labels[0], g.code);
+    assert_eq!(g.cpu.state().gpr[reg::RDX], g.code);
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 3);
+}
+
+/// smsw, sgdt, sidt, sldt, str into `[base]`: msw @0, gdtr @8, idtr @24, ldtr @40, tr @48.
+fn system_reads(a: &mut CodeAssembler, base: u64) {
+    a.mov(rcx, base).unwrap();
+    a.smsw(word_ptr(rcx)).unwrap();
+    a.sgdt(ptr(rcx + 8)).unwrap();
+    a.sidt(ptr(rcx + 24)).unwrap();
+    a.sldt(word_ptr(rcx + 40)).unwrap();
+    a.str(word_ptr(rcx + 48)).unwrap();
+}
+
+#[test]
+fn system_table_reads_match_native() {
+    let mut g = guest(0x0210_0000, |a, d| {
+        system_reads(a, d);
+        a.syscall().unwrap();
+    });
+    match g.cpu.run() {
+        Exit::Syscall { .. } => {}
+        // A host with UMIP enabled makes them fault, as it does for a native process.
+        Exit::Fault { .. } => return,
+        e => panic!("{e:?}"),
+    }
+    let mut guest_out = [0u8; 56];
+    g.engine.read(g.code + 0x1_0000, &mut guest_out).unwrap();
+
+    // The same instructions natively, in this process (they just ran without faulting here).
+    let mut native = [0u8; 56];
+    let mut a = CodeAssembler::new(64).unwrap();
+    system_reads(&mut a, native.as_mut_ptr() as u64);
+    a.ret().unwrap();
+    let code = a.assemble(0).unwrap();
+    let exec = native_exec(&code);
+    // SAFETY: position-independent code that only stores into `native`.
+    unsafe { core::mem::transmute::<u64, extern "C" fn()>(exec)() };
+
+    let word = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    for (name, o) in [("msw", 0), ("gdt limit", 8), ("idt limit", 24), ("ldtr", 40), ("tr", 48)] {
+        assert_eq!(word(&guest_out, o), word(&native, o), "{name}");
+    }
+    // Per-CPU tables: only check that the bases are kernel addresses like the native ones.
+    let qword = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    for o in [10, 26] {
+        assert_eq!(qword(&guest_out, o) >> 63, qword(&native, o) >> 63);
+    }
+}
+
+/// Copy `code` into fresh executable memory of this process.
+fn native_exec(code: &[u8]) -> u64 {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
+        }
+        // SAFETY: a fresh RWX allocation, filled before it runs.
+        unsafe {
+            let p = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 0x40) as *mut u8;
+            core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+            p as u64
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        extern "C" {
+            fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut core::ffi::c_void;
+        }
+        // SAFETY: a fresh RWX private mapping, filled before it runs.
+        unsafe {
+            let p = mmap(core::ptr::null_mut(), 0x1000, 7, 0x02 | 0x20, -1, 0) as *mut u8;
+            core::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+            p as u64
+        }
+    }
+}
