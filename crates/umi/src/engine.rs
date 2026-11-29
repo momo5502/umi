@@ -261,6 +261,9 @@ impl Engine {
     /// `[lo, hi)`, merged and in address order.
     pub fn owned_ranges(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
         let mut out: Vec<(u64, u64)> = Vec::new();
+        if hi <= lo {
+            return out;
+        }
         self.space.lock().unwrap().owned_in(lo, hi, |b, e| match out.last_mut() {
             Some(last) if last.1 == b => last.1 = e,
             _ => out.push((b, e)),

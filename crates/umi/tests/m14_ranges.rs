@@ -158,4 +158,5 @@ fn owned_ranges_list_reservations_in_a_window() {
     assert!(owned.iter().any(|&(lo, hi)| lo <= base + 0x4_0000 && base + 0x4_1000 <= hi));
     assert!(owned.iter().all(|&(lo, hi)| lo < base + 0x5_0000 && hi > base + 0x1000));
     assert!(e.owned_ranges(base + 0x8_0000, base + 0x9_0000).is_empty());
+    assert!(e.owned_ranges(base + 0x1000, base).is_empty(), "a reversed window is empty");
 }
