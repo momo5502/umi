@@ -150,8 +150,9 @@ impl Engine {
     }
 
     /// Make memory the embedder already owns at `[addr, addr+size)` (page aligned) guest memory at
-    /// its own address, with `prot`. The engine never frees it: unmapping only forgets it. Fails with
-    /// `Occupied` if it overlaps a guest mapping or the engine's own address space.
+    /// its own address, with `prot`. The engine never frees it: unmapping only forgets it. Address
+    /// space reserved with `reserve` and still without guest pages is handed over to the embedder.
+    /// Fails with `Occupied` if it overlaps a guest mapping or other engine address space.
     pub fn map_external(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
         if !addr.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || size == 0 {
             return Err(Error::Misaligned);
@@ -163,10 +164,12 @@ impl Engine {
                 return Err(Error::Occupied);
             }
         }
-        let space = self.space.lock().unwrap();
+        let mut space = self.space.lock().unwrap();
         let mut owned = false;
         space.owned_in(addr, end, |_, _| owned = true);
-        if owned {
+        // Address space the embedder reserved through the engine and then had something mapped
+        // over (a placed driver mapping) becomes the embedder's.
+        if owned && !space.disown(addr, size) {
             return Err(Error::Occupied);
         }
         space.protect(addr, size, prot)?;

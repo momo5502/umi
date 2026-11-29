@@ -201,11 +201,58 @@ impl Space {
         }
     }
 
+    /// Give up reservations inside `[addr, addr+size)` (rounded out to granules) without releasing
+    /// them: something else, such as a driver mapping placed there, owns that address space now.
+    /// Fails, changing nothing, if a reservation there holds guest pages or reaches outside it.
+    pub fn disown(&mut self, addr: u64, size: u64) -> bool {
+        let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
+        let mut bases = Vec::new();
+        let mut valid = true;
+        self.owned_in(addr, addr + size, |b, e| {
+            valid &= b >= lo && e <= hi;
+            bases.push(b);
+        });
+        if !valid || bases.iter().any(|b| self.res[b].pages != 0) {
+            return false;
+        }
+        for b in bases {
+            self.res.remove(&b);
+        }
+        let pins: Vec<(u64, u64)> = self.pins.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
+        for (b, e) in pins {
+            self.pins.remove(&b);
+            if b < lo {
+                self.pins.insert(b, lo);
+            }
+            if e > hi {
+                self.pins.insert(hi, e);
+            }
+        }
+        true
+    }
+
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
     /// the embedder mapped into the guest as it is (`Engine::map_external`).
     pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), MemError> {
-        for (a, n, _) in self.segments(addr, size) {
-            super::memory::protect(a, n as usize, prot)?;
+        for (a, n, ours) in self.segments(addr, size) {
+            if ours {
+                super::memory::protect(a, n as usize, prot)?;
+                continue;
+            }
+            // VirtualProtect can't span allocations, and memory outside the reservations can be
+            // several adjacent ones.
+            let end = a + n;
+            let mut p = a;
+            while p < end {
+                // SAFETY: a query of this process's address space.
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+                if unsafe { VirtualQuery(p as *const _, &mut info, core::mem::size_of_val(&info)) } == 0 {
+                    return Err(MemError("VirtualQuery failed", last_error()));
+                }
+                let region_end = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
+                super::memory::protect(p, (region_end - p) as usize, prot)?;
+                p = region_end;
+            }
         }
         Ok(())
     }

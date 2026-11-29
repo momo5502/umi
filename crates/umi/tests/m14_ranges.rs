@@ -190,13 +190,47 @@ fn external_memory_is_guest_memory_in_place_and_never_freed() {
     // Still the embedder's: readable after the guest forgot it.
     e.protect_range(host, PAGE, Prot::R).unwrap_err();
     assert_eq!(unsafe { *((host + 0x10) as *const u8) }, 5);
-    // Memory the engine owns can't be claimed as external.
+    // Memory the engine maps can't be claimed as external.
     e.map(0x0BFC_0000, PAGE, Prot::RW).unwrap();
     assert!(matches!(e.map_external(0x0BFC_0000, PAGE, Prot::RW), Err(Error::Occupied)));
 }
 
+#[test]
+fn reserved_space_mapped_over_by_someone_else_becomes_external() {
+    // As with a driver's placed mapping: reserve, have the space replaced, then map it in.
+    let e = Engine::new().unwrap();
+    let base = 0x0BE8_0000;
+    let size = 0x1_0000u64;
+    e.reserve(base, size).unwrap();
+    assert!(e.owns(base));
+    let host = windows_or_linux::replace(base, size as usize);
+    assert_eq!(host, base);
+    e.reserve(base + size, size).unwrap();
+    e.map_external(base, size, Prot::RW).unwrap();
+    e.write(base, &[7]).unwrap();
+    // SAFETY: the test's own allocation.
+    assert_eq!(unsafe { *(base as *const u8) }, 7);
+    assert!(!e.owns(base) && e.owns(base + size));
+    // A reservation holding guest pages stays the engine's.
+    e.map(base + size, PAGE, Prot::RW).unwrap();
+    assert!(matches!(e.map_external(base + size, size, Prot::RW), Err(Error::Occupied)));
+}
+
 #[cfg(windows)]
 mod windows_or_linux {
+    /// Replace the engine's reservation at `addr` with an allocation of our own, behind its back.
+    pub fn replace(addr: u64, size: usize) -> u64 {
+        extern "system" {
+            fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
+            fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, kind: u32) -> i32;
+        }
+        // SAFETY: frees the engine's page-less reservation (MEM_RELEASE) and commits RW memory in its place.
+        unsafe {
+            VirtualFree(addr as *mut _, 0, 0x8000);
+            VirtualAlloc(addr as *mut _, size, 0x3000, 0x04) as u64
+        }
+    }
+
     pub fn alloc(size: usize) -> u64 {
         extern "system" {
             fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut core::ffi::c_void;
@@ -208,6 +242,16 @@ mod windows_or_linux {
 
 #[cfg(not(windows))]
 mod windows_or_linux {
+    /// Replace the engine's reservation at `addr` with a mapping of our own, behind its back.
+    pub fn replace(addr: u64, size: usize) -> u64 {
+        extern "C" {
+            fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut core::ffi::c_void;
+        }
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED.
+        // SAFETY: maps over the engine's page-less reservation, as a placed driver mapping does.
+        unsafe { mmap(addr as *mut _, size, 3, 0x02 | 0x20 | 0x10, -1, 0) as u64 }
+    }
+
     pub fn alloc(size: usize) -> u64 {
         let layout = std::alloc::Layout::from_size_align(size, 0x1_0000).unwrap();
         // SAFETY: a fresh, suitably aligned allocation (never freed: the test process ends).
