@@ -134,3 +134,33 @@ fn vcpus_invalidating_each_other_concurrently_dont_deadlock() {
     let mut v = [0u8; 4];
     engine.read(base + 0x10, &mut v).ok();
 }
+
+#[test]
+fn an_invalidation_leaves_vcpus_without_code_in_the_range_linked() {
+    let base = 0x0AE0_0000u64;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1000, Prot::RX).unwrap();
+    engine.map(base + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(eax, 1).unwrap();
+    a.syscall().unwrap();
+    engine.write(base, &a.assemble(base).unwrap()).unwrap();
+    let run = |cpu: &mut Vcpu| {
+        cpu.state_mut().rip = base;
+        cpu.state_mut().gpr[reg::RSP] = base + 0x1_FF00;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    };
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    run(&mut cpu);
+    let _peer = Vcpu::new(&engine).unwrap();
+
+    // Data the vCPU has no code on.
+    engine.protect_range(base + 0x1_0000, 0x1000, Prot::R).unwrap();
+    run(&mut cpu);
+    assert_eq!(cpu.stats.unlinked_by_peers, 0);
+
+    // Its code page.
+    engine.protect_range(base, 0x1000, Prot::RX).unwrap();
+    run(&mut cpu);
+    assert_eq!(cpu.stats.unlinked_by_peers, 1);
+}

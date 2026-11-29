@@ -419,6 +419,15 @@ impl Engine {
             vcpus.retain(|w| w.strong_count() > 0);
             vcpus.iter().filter_map(|w| w.upgrade()).collect()
         };
+        // Only vCPUs with code translated from the range are affected. A translation records its
+        // pages before decoding, so one that starts after this check reads the changed bytes.
+        let list: Vec<_> = list
+            .into_iter()
+            .filter(|v| match range {
+                None => true,
+                Some((lo, hi)) => v.code_pages.lock().unwrap().range(lo & !(PAGE - 1)..hi).next().is_some(),
+            })
+            .collect();
         for v in &list {
             let mut q = v.pending.lock().unwrap();
             // Bounded while the vCPU is idle: a full flush subsumes everything, and a range already
@@ -452,6 +461,7 @@ impl Engine {
             // no lock, so waiting under the invalidation lock can't deadlock; a vCPU in its
             // dispatcher (e.g. another writer) is never waited for.
             let exits = v.exits.load(Ordering::SeqCst);
+            v.unlinked.fetch_add(1, Ordering::Relaxed);
             v.unlink_all();
             while v.in_cache.load(Ordering::SeqCst) && v.exits.load(Ordering::SeqCst) == exits {
                 std::thread::yield_now();
@@ -602,6 +612,11 @@ pub(crate) struct VcpuShared {
     exits: AtomicU64,
     /// Patched link jumps: rel32 address -> original rel32 (pointing at the dispatcher stub).
     links: Mutex<HashMap<u64, i32>>,
+    /// Guest pages this vCPU has translated code from (a superset: cleared only by a full flush).
+    /// An invalidation leaves a vCPU without code in its range alone.
+    code_pages: Mutex<std::collections::BTreeSet<u64>>,
+    /// Times another vCPU's invalidation unlinked this one.
+    unlinked: AtomicU64,
     /// The host thread inside `run`, if any (a real handle, owned).
     thread: Mutex<Option<crate::host::thread::Thread>>,
     ibl: [u64; 2],
@@ -666,6 +681,14 @@ pub struct Stats {
     pub guest_insns_translated: u64,
     pub links_patched: u64,
     pub ibl_misses: u64,
+    /// Exits to resolve a not-yet-linked direct branch.
+    pub link_exits: u64,
+    /// Exits at a site (syscalls, traps, hooks, emulated instructions, check failures, ...).
+    pub site_exits: u64,
+    /// Exits for a host fault in translated code.
+    pub fault_exits: u64,
+    /// Times another vCPU's invalidation unlinked this one (all links restored, IBL reset).
+    pub unlinked_by_peers: u64,
     pub dispatcher_entries: u64,
     pub cache_flushes: u64,
     pub far_transfers: u64,
@@ -717,6 +740,8 @@ impl Vcpu {
             in_cache: Default::default(),
             exits: AtomicU64::new(0),
             links: Mutex::new(HashMap::new()),
+            code_pages: Mutex::new(std::collections::BTreeSet::new()),
+            unlinked: AtomicU64::new(0),
             thread: Mutex::new(None),
             ibl,
             ibl_miss: miss,
@@ -949,6 +974,7 @@ impl Vcpu {
     /// Drop every translation.
     pub fn flush(&mut self) {
         self.fix_saved_fip();
+        self.shared.code_pages.lock().unwrap().clear();
         self.page_blocks.clear();
         self.incoming.clear();
         self.blocks.clear();
@@ -1012,6 +1038,13 @@ impl Vcpu {
         let checked = self.engine.is_unprotected_code(page) || self.engine.is_unprotected_code(page + PAGE);
         if checked {
             self.stats.checked_blocks_translated += 1;
+        }
+        // Before reading the source: see `Engine::invalidate`. A block stays within its page plus
+        // at most one instruction into the next.
+        {
+            let mut pages = self.shared.code_pages.lock().unwrap();
+            pages.insert(page);
+            pages.insert(page + PAGE);
         }
         loop {
             let engine = self.engine.clone();
@@ -1114,13 +1147,7 @@ impl Vcpu {
             return;
         }
         for (lo, hi) in pending.into_iter().flatten() {
-            let mut page = lo & !(PAGE - 1);
-            while page < hi {
-                for id in self.page_blocks.remove(&page).unwrap_or_default() {
-                    self.kill_block(id);
-                }
-                page += PAGE;
-            }
+            self.invalidate_local(lo, hi);
         }
     }
 
@@ -1217,6 +1244,7 @@ impl Vcpu {
         let shared = self.shared.clone();
         let _thread = ThreadRegistration::new(&shared);
         let exit = self.run_inner();
+        self.stats.unlinked_by_peers = self.shared.unlinked.load(Ordering::Relaxed);
         // Unspent budget of the current chunk goes back to the total.
         let chunk = self.chunk();
         if let Some(left) = self.budget.as_mut() {
@@ -1340,6 +1368,7 @@ impl Vcpu {
             let site = (reason >> 8) as usize;
             match reason & 0xFF {
                 reason::LINK => {
+                    self.stats.link_exits += 1;
                     let SiteKind::Link { target } = self.sites[site].kind else { unreachable!("LINK reason on a non-link site") };
                     let site_mode = self.sites[site].mode;
                     self.state_mut().rip = target;
@@ -1363,105 +1392,111 @@ impl Vcpu {
                         return step(self);
                     }
                 }
-                reason::SITE => match self.sites[site].kind {
-                    SiteKind::Exit { exit, resume } => {
-                        self.state_mut().rip = resume;
-                        match exit {
-                            // The instruction did not execute.
-                            Exit::Unsupported { .. } => self.refund(1),
-                            Exit::Hook { pc } => self.hook_skip = Some((pc, self.mode)),
-                            _ => {}
-                        }
-                        return self.deliver(exit);
-                    }
-                    SiteKind::SegLoad { ins } => {
-                        self.state_mut().rip = ins.ip();
-                        match self.segment_load(&ins) {
-                            Err(fault) => {
-                                self.refund(1);
-                                return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                reason::SITE => {
+                    self.stats.site_exits += 1;
+                    match self.sites[site].kind {
+                        SiteKind::Exit { exit, resume } => {
+                            self.state_mut().rip = resume;
+                            match exit {
+                                // The instruction did not execute.
+                                Exit::Unsupported { .. } => self.refund(1),
+                                Exit::Hook { pc } => self.hook_skip = Some((pc, self.mode)),
+                                _ => {}
                             }
-                            Ok(Some(exit)) => return exit,
-                            Ok(None) if tf => return step(self),
-                            Ok(None) => {}
+                            return self.deliver(exit);
                         }
-                    }
-                    SiteKind::FipFixup { ins } => {
-                        // The instruction itself already executed (and was charged).
-                        self.fix_fip(&ins);
-                        self.state_mut().rip = ins.next_ip();
-                        if tf {
-                            return step(self);
+                        SiteKind::SegLoad { ins } => {
+                            self.state_mut().rip = ins.ip();
+                            match self.segment_load(&ins) {
+                                Err(fault) => {
+                                    self.refund(1);
+                                    return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                                }
+                                Ok(Some(exit)) => return exit,
+                                Ok(None) if tf => return step(self),
+                                Ok(None) => {}
+                            }
                         }
-                    }
-                    SiteKind::Flags { ins } => {
-                        self.state_mut().rip = ins.ip();
-                        if let Err(fault) = self.flags_insn(&ins) {
-                            self.refund(1);
-                            return self.deliver(Exit::Fault { pc: ins.ip(), fault });
-                        }
-                        // popf that sets TF traps only after the *next* instruction.
-                        if tf {
-                            return step(self);
-                        }
-                    }
-                    SiteKind::Far { ins } => {
-                        self.state_mut().rip = ins.ip();
-                        if let Err(fault) = self.far_transfer(&ins) {
-                            self.refund(1);
-                            return self.deliver(Exit::Fault { pc: ins.ip(), fault });
-                        }
-                        self.stats.far_transfers += 1;
-                        if tf {
-                            return step(self);
-                        }
-                    }
-                    SiteKind::Stop { pc } => {
-                        self.state_mut().rip = pc;
-                        self.stop_flag().store(0, Ordering::Release);
-                        return Exit::Stopped;
-                    }
-                    SiteKind::Budget { pc, n: need } => {
-                        // The check already refunded this block's charge.
-                        self.state_mut().rip = pc;
-                        if self.budget.is_none() {
-                            self.refill();
-                            continue;
-                        }
-                        let left = self.budget.unwrap_or(0) + self.chunk().max(0) as u64;
-                        if left == 0 {
-                            return Exit::BudgetExhausted;
-                        }
-                        // Pool everything into the chunk; a block that doesn't fit gets a tail
-                        // translation limited to exactly what is left.
-                        self.budget = Some(left);
-                        self.set_chunk(0);
-                        self.refill();
-                        if (left as usize) < need {
-                            temp = Some(Temp { skip_hook: false, max_insns: left as usize });
-                        }
-                    }
-                    SiteKind::CheckFail { pc, lo, hi, entry, tail } => {
-                        // The block's source changed under it: drop the blocks on those bytes and
-                        // continue at `pc` (nothing after the check point has run).
-                        self.invalidate_local(lo, hi);
-                        self.state_mut().rip = pc;
-                        if entry {
-                            // Before the budget charge and before any guest instruction: just
-                            // retranslate (no single-step completed).
-                            self.stats.entry_check_mismatches += 1;
-                        } else {
-                            // The store retired; the rest of the charged block didn't run.
-                            self.stats.post_store_check_exits += 1;
-                            self.refund(tail);
+                        SiteKind::FipFixup { ins } => {
+                            // The instruction itself already executed (and was charged).
+                            self.fix_fip(&ins);
+                            self.state_mut().rip = ins.next_ip();
                             if tf {
                                 return step(self);
                             }
                         }
+                        SiteKind::Flags { ins } => {
+                            self.state_mut().rip = ins.ip();
+                            if let Err(fault) = self.flags_insn(&ins) {
+                                self.refund(1);
+                                return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                            }
+                            // popf that sets TF traps only after the *next* instruction.
+                            if tf {
+                                return step(self);
+                            }
+                        }
+                        SiteKind::Far { ins } => {
+                            self.state_mut().rip = ins.ip();
+                            if let Err(fault) = self.far_transfer(&ins) {
+                                self.refund(1);
+                                return self.deliver(Exit::Fault { pc: ins.ip(), fault });
+                            }
+                            self.stats.far_transfers += 1;
+                            if tf {
+                                return step(self);
+                            }
+                        }
+                        SiteKind::Stop { pc } => {
+                            self.state_mut().rip = pc;
+                            self.stop_flag().store(0, Ordering::Release);
+                            return Exit::Stopped;
+                        }
+                        SiteKind::Budget { pc, n: need } => {
+                            // The check already refunded this block's charge.
+                            self.state_mut().rip = pc;
+                            if self.budget.is_none() {
+                                self.refill();
+                                continue;
+                            }
+                            let left = self.budget.unwrap_or(0) + self.chunk().max(0) as u64;
+                            if left == 0 {
+                                return Exit::BudgetExhausted;
+                            }
+                            // Pool everything into the chunk; a block that doesn't fit gets a tail
+                            // translation limited to exactly what is left.
+                            self.budget = Some(left);
+                            self.set_chunk(0);
+                            self.refill();
+                            if (left as usize) < need {
+                                temp = Some(Temp { skip_hook: false, max_insns: left as usize });
+                            }
+                        }
+                        SiteKind::CheckFail { pc, lo, hi, entry, tail } => {
+                            // The block's source changed under it: drop the blocks on those bytes and
+                            // continue at `pc` (nothing after the check point has run).
+                            self.invalidate_local(lo, hi);
+                            self.state_mut().rip = pc;
+                            if entry {
+                                // Before the budget charge and before any guest instruction: just
+                                // retranslate (no single-step completed).
+                                self.stats.entry_check_mismatches += 1;
+                            } else {
+                                // The store retired; the rest of the charged block didn't run.
+                                self.stats.post_store_check_exits += 1;
+                                self.refund(tail);
+                                if tf {
+                                    return step(self);
+                                }
+                            }
+                        }
+                        SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
                     }
-                    SiteKind::Link { .. } => unreachable!("SITE reason on a link site"),
-                },
-                reason::FAULT => return self.recover_fault(),
+                }
+                reason::FAULT => {
+                    self.stats.fault_exits += 1;
+                    return self.recover_fault();
+                }
                 r => panic!("umi: corrupt exit reason {r:#x}"),
             }
         }
