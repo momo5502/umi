@@ -377,36 +377,44 @@ impl Engine {
         }
         let maps = self.maps.read().unwrap();
         let pieces = Self::walk(&maps, addr, data.len() as u64).ok_or(Error::NotMapped)?;
-        {
-            // Under `space`: nobody changes the protection between ours and the copy.
-            let space = self.space.lock().unwrap();
-            let span = |a: u64, n: u64| (a & !(PAGE - 1), ((a + n + PAGE - 1) & !(PAGE - 1)) - (a & !(PAGE - 1)));
-            let mut opened = 0;
-            let mut result = Ok(());
-            for &(a, n, prot) in &pieces {
-                let (lo, size) = span(a, n);
-                if let Err(e) = space.protect(lo, size, Prot::RW, Some(&[(lo, size, prot)])) {
-                    result = Err(e);
-                    break;
-                }
-                opened += 1;
-            }
-            if result.is_ok() {
-                // SAFETY: mapped guest memory (held `maps`), host-writable now.
-                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
-            }
-            for &(a, n, prot) in &pieces[..opened] {
-                let (lo, size) = span(a, n);
-                let restored = space.protect(lo, size, prot, Some(&[(lo, size, Prot::RW)]));
-                result = result.and(restored);
-            }
-            result?;
-        }
+        // SAFETY: mapped guest memory (held `maps`), host-writable while the copy runs.
+        self.with_host_access(pieces.iter().copied(), |_| Prot::RW, || unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len())
+        })?;
         drop(maps);
         if pieces.iter().any(|&(_, _, prot)| prot.contains(Prot::X)) {
             self.invalidate(Some((addr, addr + data.len() as u64)), None);
         }
         Ok(())
+    }
+
+    fn with_host_access(
+        &self,
+        pieces: impl Iterator<Item = (u64, u64, Prot)> + Clone,
+        opened: impl Fn(Prot) -> Prot,
+        access: impl FnOnce(),
+    ) -> Result<(), Error> {
+        let space = self.space.lock().unwrap();
+        let span = |a: u64, n: u64| (a & !(PAGE - 1), ((a + n + PAGE - 1) & !(PAGE - 1)) - (a & !(PAGE - 1)));
+        let mut changed = 0;
+        let mut result = Ok(());
+        for (a, n, p) in pieces.clone() {
+            let (lo, size) = span(a, n);
+            if let Err(e) = space.protect(lo, size, opened(p), Some(&[(lo, size, p)])) {
+                result = Err(e);
+                break;
+            }
+            changed += 1;
+        }
+        if result.is_ok() {
+            access();
+        }
+        for (a, n, p) in pieces.take(changed) {
+            let (lo, size) = span(a, n);
+            let restored = space.protect(lo, size, p, Some(&[(lo, size, opened(p))]));
+            result = result.and(restored);
+        }
+        result.map_err(Error::from)
     }
 
     /// The mappings covering `[addr, addr+len)` as (start, length, protection) pieces, or None if
@@ -539,30 +547,11 @@ impl Engine {
             unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
             return Ok(());
         }
-        // Guest-unreadable pieces (no-access, execute-only) are made host-readable for the copy,
-        // under `space` so no protection change interleaves.
-        let space = self.space.lock().unwrap();
-        let span = |a: u64, n: u64| (a & !(PAGE - 1), ((a + n + PAGE - 1) & !(PAGE - 1)) - (a & !(PAGE - 1)));
-        let mut opened = 0;
-        let mut result = Ok(());
-        for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)) {
-            let (lo, size) = span(a, n);
-            if let Err(e) = space.protect(lo, size, p | Prot::R, Some(&[(lo, size, p)])) {
-                result = Err(e);
-                break;
-            }
-            opened += 1;
-        }
-        if result.is_ok() {
-            // SAFETY: mapped (held `maps`) and host-readable now.
-            unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
-        }
-        for &(a, n, p) in pieces.iter().filter(|&&(_, _, p)| hidden(p)).take(opened) {
-            let (lo, size) = span(a, n);
-            let restored = space.protect(lo, size, p, Some(&[(lo, size, p | Prot::R)]));
-            result = result.and(restored);
-        }
-        Ok(result?)
+        // Guest-unreadable pieces (no-access, execute-only) are made host-readable for the copy.
+        // SAFETY: mapped (held `maps`) and host-readable while the copy runs.
+        self.with_host_access(pieces.iter().copied().filter(|&(_, _, p)| hidden(p)), |p| p | Prot::R, || unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len())
+        })
     }
 }
 

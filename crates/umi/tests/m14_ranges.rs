@@ -1,5 +1,5 @@
 //! Range-granular memory management (what an OS-level embedder needs): protect/unmap page subranges
-//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0C50_0000.
+//! of mappings, reserve address space ahead of mapping it. Addresses 0x0B80_0000..0x0D11_0000.
 
 use iced_x86::code_asm::*;
 use umi::{reg, Access, Engine, Error, Exit, Fault, Prot, Vcpu};
@@ -193,7 +193,6 @@ fn external_memory_is_guest_memory_in_place_and_never_freed() {
 
 #[test]
 fn reserved_space_mapped_over_by_someone_else_becomes_external() {
-    // As with a driver's placed mapping: reserve, have the space replaced, then map it in.
     let e = Engine::new().unwrap();
     let base = 0x0BE8_0000;
     let size = 0x1_0000u64;
@@ -440,8 +439,6 @@ fn one_allocation_over_two_handed_reservations_is_released_when_handed_back() {
 #[test]
 fn the_embedders_own_memory_stays_until_it_hands_the_range_back() {
     use windows_or_linux::*;
-    // Address space reserved through the engine, replaced by the embedder's own buffer and made
-    // inaccessible: forgetting the mapping must not touch the buffer.
     let e = Engine::new().unwrap();
     let base = 0x0C70_0000u64;
     let size = 0x1_0000u64;
