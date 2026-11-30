@@ -80,6 +80,7 @@ impl Space {
             new.push((p, gap_end - p));
             p = gap_end;
         }
+        super::release_handed(&mut self.handed, lo, hi);
         Ok(())
     }
 
@@ -260,15 +261,20 @@ impl Space {
     /// embedder says its mapping there is gone. Every allocation lying wholly in it with nothing
     /// committed (what a driver keeps after unmapping a placed mapping) is released; anything else
     /// stays. The rest of a handed range stays handed over.
-    pub fn reclaim(&mut self, addr: u64, size: u64) {
+    pub fn reclaim(&mut self, addr: u64, size: u64) -> Result<(), MemError> {
         let end = addr + size;
-        let handed: Vec<(u64, u64)> =
-            self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b.max(addr), e.min(end))).collect();
-        super::release_handed(&mut self.handed, addr, end);
+        let mut handed: Vec<(u64, u64)> = Vec::new();
+        for (&b, &e) in self.handed.range(..end).filter(|(_, &e)| e > addr) {
+            let (b, e) = (b.max(addr), e.min(end));
+            match handed.last_mut() {
+                Some(last) if last.1 == b => last.1 = e,
+                _ => handed.push((b, e)),
+            }
+        }
         for (lo, hi) in handed {
             let mut p = lo;
             while p < hi {
-                let Some(info) = query(p) else { break };
+                let info = query(p).ok_or(MemError("VirtualQuery failed", last_error()))?;
                 let base = info.AllocationBase as u64;
                 if info.State == MEM_RESERVE && base >= lo {
                     if let Some(alloc_end) = reserved_allocation_end(base).filter(|&e| e <= hi) {
@@ -280,6 +286,8 @@ impl Space {
                 p = info.BaseAddress as u64 + info.RegionSize as u64;
             }
         }
+        super::release_handed(&mut self.handed, addr, end);
+        Ok(())
     }
 }
 
@@ -288,7 +296,6 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     (unsafe { VirtualQuery(at as *const _, &mut info, core::mem::size_of_val(&info)) } != 0).then_some(info)
 }
 
-/// The end of the allocation at `base` if none of it is committed.
 fn reserved_allocation_end(base: u64) -> Option<u64> {
     let mut p = base;
     while let Some(info) = query(p).filter(|i| i.AllocationBase as u64 == base) {

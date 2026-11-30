@@ -31,8 +31,6 @@ pub mod veh;
 
 pub mod thread;
 
-/// Take `[lo, hi)` out of a space's handed-over ranges (start -> end), keeping what is left of
-/// them on either side.
 fn release_handed(handed: &mut std::collections::BTreeMap<u64, u64>, lo: u64, hi: u64) {
     let overlapping: Vec<(u64, u64)> = handed.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
     for (b, e) in overlapping {

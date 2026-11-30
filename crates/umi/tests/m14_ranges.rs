@@ -266,8 +266,6 @@ fn what_a_driver_leaves_of_a_placed_mapping_is_released_once_handed_back() {
 #[test]
 fn an_allocation_with_committed_memory_stays_when_the_range_comes_back() {
     use windows_or_linux::*;
-    // The driver's reservation is gone and another allocation took the address before the
-    // embedder handed the range back, committing only part of itself.
     let e = Engine::new().unwrap();
     let base = 0x0C90_0000u64;
     let size = 0x1_0000u64;
@@ -287,9 +285,6 @@ fn an_allocation_with_committed_memory_stays_when_the_range_comes_back() {
 #[test]
 fn handing_back_part_of_a_handed_range_releases_only_that_part() {
     use windows_or_linux::*;
-    // Two reservations handed over in one range, each left by a driver: only the first comes back.
-    // A reservation made there afterwards, and the second one, are never released by handing the
-    // first back again.
     let e = Engine::new().unwrap();
     let base = 0x0CB0_0000u64;
     let size = 0x1_0000u64;
@@ -336,8 +331,6 @@ fn a_failed_takeover_leaves_what_was_mapped_over_the_reservation_as_it_was() {
 #[test]
 fn handing_back_part_of_a_handed_range_leaves_the_rest_the_embedders() {
     use windows_or_linux::*;
-    // A handed-over range holding two of the embedder's buffers: A on its first page, B (no
-    // access) on the rest. Only A comes back.
     let e = Engine::new().unwrap();
     let base = 0x0CA0_0000u64;
     let size = 0x1_0000u64;
@@ -355,11 +348,93 @@ fn handing_back_part_of_a_handed_range_leaves_the_rest_the_embedders() {
     make_readable(b, (size - PAGE) as usize);
     assert_eq!(unsafe { *(b as *const u8) }, 0x5A);
 
-    // B, gone from the guest but still the embedder's, stays until B comes back.
     e.unmap_range(b, size - PAGE).unwrap();
     leave_reserved(b, (size - PAGE) as usize);
     e.reclaim(b, size - PAGE).unwrap();
     assert!(is_free(b, (size - PAGE) as usize));
+}
+
+#[test]
+fn a_failed_write_across_mappings_leaves_the_earlier_ones_as_they_were() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0CD0_0000u64;
+    let half = 0x1_0000u64;
+    e.map(base, half, Prot::R).unwrap();
+    assert_eq!(read_only_view_at(base + half, half as usize), base + half);
+    e.map_external(base + half, half, Prot::R).unwrap();
+    assert!(e.write(base + half - 1, &[1, 2]).is_err());
+    assert!(!host_writable(base + half - PAGE));
+}
+
+#[test]
+fn a_failed_read_across_mappings_leaves_the_earlier_ones_as_they_were() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0CE0_0000u64;
+    let half = 0x1_0000u64;
+    e.map(base, half, Prot::NONE).unwrap();
+    assert_eq!(commit_at(base + half, half as usize), base + half);
+    e.map_external(base + half, half, Prot::NONE).unwrap();
+    free(base + half, half as usize);
+    let mut out = [0u8; 2];
+    assert!(e.read(base + half - 1, &mut out).is_err());
+    assert!(!host_readable(base + half - PAGE));
+}
+
+#[test]
+fn a_range_the_engine_reserves_again_is_no_longer_handed_over() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0CF0_0000u64;
+    let size = 0x1_0000u64;
+    e.reserve(base, size).unwrap();
+    assert_eq!(replace(base, size as usize), base);
+    e.map_external(base, size, Prot::RW).unwrap();
+    free(base, size as usize);
+    e.unmap(base).unwrap();
+    e.reserve(base, size).unwrap();
+    e.reclaim(base, size).unwrap();
+    assert!(!is_free(base, size as usize));
+    e.map(base, PAGE, Prot::RW).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_range_stays_handed_over_when_the_host_mappings_cannot_be_read() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0D10_0000u64;
+    let size = 0x1_0000u64;
+    e.reserve(base, size).unwrap();
+    assert_eq!(replace(base, size as usize), base);
+    e.map_external(base, size, Prot::RW).unwrap();
+    leave_reserved(base, size as usize);
+    e.unmap(base).unwrap();
+    e.fail_next_host_query();
+    assert!(matches!(e.reclaim(base, size), Err(Error::Host(_))));
+    assert!(!is_free(base, size as usize));
+    e.reclaim(base, size).unwrap();
+    assert!(is_free(base, size as usize));
+}
+
+#[cfg(windows)]
+#[test]
+fn one_allocation_over_two_handed_reservations_is_released_when_handed_back() {
+    use windows_or_linux::*;
+    let e = Engine::new().unwrap();
+    let base = 0x0D00_0000u64;
+    let size = 0x1_0000u64;
+    e.reserve(base, size).unwrap();
+    e.reserve(base + size, size).unwrap();
+    free(base, 0);
+    free(base + size, 0);
+    assert_eq!(commit_at(base, 2 * size as usize), base);
+    e.map_external(base, 2 * size, Prot::RW).unwrap();
+    leave_reserved(base, 2 * size as usize);
+    e.unmap_range(base, 2 * size).unwrap();
+    e.reclaim(base, 2 * size).unwrap();
+    assert!(is_free(base, size as usize) && is_free(base + size, size as usize));
 }
 
 #[test]
@@ -483,6 +558,14 @@ mod windows_or_linux {
         query(addr).Protect
     }
 
+    pub fn host_writable(addr: u64) -> bool {
+        host_protection(addr) == PAGE_READWRITE
+    }
+
+    pub fn host_readable(addr: u64) -> bool {
+        host_protection(addr) != PAGE_NOACCESS
+    }
+
     pub fn is_free(addr: u64, _size: usize) -> bool {
         query(addr).State == MEM_FREE
     }
@@ -558,14 +641,22 @@ mod windows_or_linux {
         got
     }
 
-    pub fn host_writable(addr: u64) -> bool {
+    fn host_permits(addr: u64, index: usize, flag: u8) -> bool {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         maps.lines().any(|line| {
             let mut fields = line.split_ascii_whitespace();
             let (range, perms) = (fields.next().unwrap(), fields.next().unwrap());
             let (start, stop) = range.split_once('-').unwrap();
             let (start, stop) = (u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(stop, 16).unwrap());
-            (start..stop).contains(&addr) && perms.as_bytes()[1] == b'w'
+            (start..stop).contains(&addr) && perms.as_bytes()[index] == flag
         })
+    }
+
+    pub fn host_writable(addr: u64) -> bool {
+        host_permits(addr, 1, b'w')
+    }
+
+    pub fn host_readable(addr: u64) -> bool {
+        host_permits(addr, 0, b'r')
     }
 }

@@ -19,6 +19,7 @@ pub struct Space {
     pins: BTreeMap<u64, u64>,
     /// Address space `disown` handed to the embedder (start -> end), taken back by `reclaim`.
     handed: BTreeMap<u64, u64>,
+    fail_next_query: bool,
 }
 
 fn errno() -> u32 {
@@ -130,6 +131,7 @@ impl Space {
             new.push(p);
             p = gap_end;
         }
+        super::release_handed(&mut self.handed, lo, hi);
         Ok(())
     }
 
@@ -300,6 +302,10 @@ impl Space {
         true
     }
 
+    pub(crate) fn fail_next_host_query(&mut self) {
+        self.fail_next_query = true;
+    }
+
     /// Whether `disown` would succeed: every reservation there lies inside the range and holds no
     /// guest pages.
     pub fn can_disown(&self, addr: u64, size: u64) -> bool {
@@ -313,18 +319,21 @@ impl Space {
     /// embedder says its mapping there is gone. The inaccessible private anonymous areas in it
     /// (what a driver keeps after unmapping a placed mapping) are unmapped; anything else stays.
     /// The rest of a handed range stays handed over.
-    pub fn reclaim(&mut self, addr: u64, size: u64) {
+    pub fn reclaim(&mut self, addr: u64, size: u64) -> Result<(), MemError> {
         let end = addr + size;
         let handed: Vec<(u64, u64)> =
             self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b.max(addr), e.min(end))).collect();
-        super::release_handed(&mut self.handed, addr, end);
+        let mut leftovers = Vec::new();
         for (b, e) in handed {
-            for (s, t, prot, private_anonymous) in host_areas(b, e).unwrap_or_default() {
-                if prot == libc::PROT_NONE && private_anonymous {
-                    release(s, t - s);
-                }
-            }
+            let areas = if std::mem::take(&mut self.fail_next_query) { None } else { host_areas(b, e) };
+            let areas = areas.ok_or(MemError("reading /proc/self/maps failed", 0))?;
+            leftovers.extend(areas.into_iter().filter(|&(_, _, prot, private_anonymous)| prot == libc::PROT_NONE && private_anonymous));
         }
+        for (s, t, _, _) in leftovers {
+            release(s, t - s);
+        }
+        super::release_handed(&mut self.handed, addr, end);
+        Ok(())
     }
 
     /// Change the protection of `[addr, addr+size)`, including memory outside the reservations that
