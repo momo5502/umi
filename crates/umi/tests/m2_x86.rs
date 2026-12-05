@@ -207,10 +207,10 @@ fn crossing_between_modes_reuses_the_translations_of_both() {
     // `shared` runs in both modes, reached indirectly from each: `mov eax, cs ; ret` reads 0x23
     // in x86 and 0x33 in x64. x86 calls it, far-calls x64 code that calls it too, and stops.
     let mut g = guest(
-        0x0260_0000,
+        0x0280_0000,
         |a, data| {
             a.mov(ebx, data as u32).unwrap();
-            a.mov(esi, 0x0260_4000).unwrap();
+            a.mov(esi, 0x0280_4000).unwrap();
             a.call(esi).unwrap();
             a.mov(dword_ptr(ebx + 8), eax).unwrap();
             a.call(fword_ptr(ebx)).unwrap();
@@ -218,7 +218,7 @@ fn crossing_between_modes_reuses_the_translations_of_both() {
             vec![]
         },
         Some(&|a, _| {
-            a.mov(rsi, 0x0260_4000u64).unwrap();
+            a.mov(rsi, 0x0280_4000u64).unwrap();
             a.call(rsi).unwrap();
             a.mov(dword_ptr(rbx + 12), eax).unwrap();
             a.db(&[0xCB]).unwrap(); // retf: 32-bit operand size in 64-bit mode
@@ -226,7 +226,7 @@ fn crossing_between_modes_reuses_the_translations_of_both() {
         }),
     );
     g.engine.write(g.code + 0x4000, &[0x8C, 0xC8, 0xC3]).unwrap(); // mov eax, cs ; ret
-    let mut ptr = 0x0260_8000u32.to_le_bytes().to_vec();
+    let mut ptr = 0x0280_8000u32.to_le_bytes().to_vec();
     ptr.extend_from_slice(&0x33u16.to_le_bytes());
     let data = g.code + 0x1_0000;
     g.engine.write(data, &ptr).unwrap();
