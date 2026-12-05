@@ -203,6 +203,65 @@ fn heavens_gate_round_trip() {
 }
 
 #[test]
+fn crossing_between_modes_reuses_the_translations_of_both() {
+    // `shared` runs in both modes, reached indirectly from each: `mov eax, cs ; ret` reads 0x23
+    // in x86 and 0x33 in x64. x86 calls it, far-calls x64 code that calls it too, and stops.
+    let mut g = guest(
+        0x0260_0000,
+        |a, data| {
+            a.mov(ebx, data as u32).unwrap();
+            a.mov(esi, 0x0260_4000).unwrap();
+            a.call(esi).unwrap();
+            a.mov(dword_ptr(ebx + 8), eax).unwrap();
+            a.call(fword_ptr(ebx)).unwrap();
+            a.sysenter().unwrap();
+            vec![]
+        },
+        Some(&|a, _| {
+            a.mov(rsi, 0x0260_4000u64).unwrap();
+            a.call(rsi).unwrap();
+            a.mov(dword_ptr(rbx + 12), eax).unwrap();
+            a.db(&[0xCB]).unwrap(); // retf: 32-bit operand size in 64-bit mode
+            vec![]
+        }),
+    );
+    g.engine.write(g.code + 0x4000, &[0x8C, 0xC8, 0xC3]).unwrap(); // mov eax, cs ; ret
+    let mut ptr = 0x0260_8000u32.to_le_bytes().to_vec();
+    ptr.extend_from_slice(&0x33u16.to_le_bytes());
+    let data = g.code + 0x1_0000;
+    g.engine.write(data, &ptr).unwrap();
+    let pass = |g: &mut Guest, x86_cs: u8| {
+        g.cpu.set_mode(Mode::X86);
+        g.cpu.state_mut().rip = g.code;
+        g.cpu.state_mut().gpr[reg::RSP] = g.stack_top;
+        assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+        let mut seen = [0u8; 8];
+        g.engine.read(data + 8, &mut seen).unwrap();
+        assert_eq!(seen, [x86_cs, 0, 0, 0, 0x33, 0, 0, 0]);
+    };
+    pass(&mut g, 0x23);
+    let translated = g.cpu.stats.blocks_translated;
+    for _ in 0..3 {
+        pass(&mut g, 0x23);
+    }
+    assert_eq!(g.cpu.stats.blocks_translated, translated);
+    assert_eq!(g.cpu.stats.selector_flushes, 0);
+
+    // Another x86 code selector drops the translations that read the old one.
+    let flushes = g.cpu.stats.cache_flushes;
+    g.cpu.set_code_selectors(0x23, 0x33);
+    assert_eq!(g.cpu.stats.cache_flushes, flushes);
+    g.cpu.set_code_selectors(0x1B, 0x33);
+    assert_eq!(g.cpu.stats.cache_flushes, flushes + 1);
+    pass(&mut g, 0x1B);
+
+    // Other selectors are still translation-time constants.
+    g.cpu.state_mut().sel[3] = 0x53;
+    pass(&mut g, 0x1B);
+    assert_eq!(g.cpu.stats.selector_flushes, 1);
+}
+
+#[test]
 fn wow64_style_far_call_and_retf() {
     // x86: call far [ebx] (m16:32 -> 0x33:x64) ; x64 code: add eax, 5 ; retf (32-bit pops)
     let mut g = guest(

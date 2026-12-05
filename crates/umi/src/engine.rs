@@ -595,7 +595,8 @@ pub struct Vcpu {
     hooks: BTreeMap<u64, (u64, u64)>,
     next_hook: u64,
     stoppable: bool,
-    /// Selector values the current translations were made with.
+    /// Selector values the current translations were made with, but for CS (index 1), which
+    /// follows from each block's mode (`code_selectors`).
     translated_selectors: [u16; 6],
     pub stats: Stats,
 }
@@ -809,8 +810,8 @@ impl Vcpu {
             hooks: BTreeMap::new(),
             next_hook: 1,
             stoppable: false,
-            // The defaults (CS = the x64 selector): no spurious flush on the first run.
-            translated_selectors: { let mut s = CpuState::default().sel; s[1] = 0x33; s },
+            // The default data selectors: no spurious flush on the first run.
+            translated_selectors: CpuState::default().sel,
             stats: Stats::default(),
         };
         vcpu.reset_ibl();
@@ -844,7 +845,10 @@ impl Vcpu {
     /// The code selectors far transfers use to switch between x86 and x64 (default: Windows'
     /// 0x23 and 0x33). Any other selector in a far transfer raises #GP.
     pub fn set_code_selectors(&mut self, x86: u16, x64: u16) {
-        self.code_selectors = (x86, x64);
+        if self.code_selectors != (x86, x64) {
+            self.code_selectors = (x86, x64);
+            self.flush();
+        }
     }
 
     fn mode_for(&self, sel: u16) -> Option<Mode> {
@@ -1101,7 +1105,14 @@ impl Vcpu {
                 policy: &self.policy,
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
                 max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
-                selectors: self.translated_selectors,
+                selectors: {
+                    let mut s = self.translated_selectors;
+                    s[1] = match mode {
+                        Mode::X86 => self.code_selectors.0,
+                        Mode::X64 => self.code_selectors.1,
+                    };
+                    s
+                },
                 checked,
             };
             let host_ip = (self.caches[ci].next + 15) & !15;
@@ -1343,9 +1354,10 @@ impl Vcpu {
             if self.budget == Some(0) && self.chunk() <= 0 {
                 return Exit::BudgetExhausted;
             }
-            // Selector reads are translation-time constants: retranslate when they change.
+            // Selector reads are translation-time constants: retranslate when they change. CS
+            // follows from the mode, which translations are keyed by.
             let mut sel = self.state().sel;
-            sel[1] = self.cs();
+            sel[1] = self.translated_selectors[1];
             if sel != self.translated_selectors {
                 self.stats.selector_flushes += 1;
                 self.flush();
