@@ -657,3 +657,20 @@ mod windows_or_linux {
         host_permits(addr, 0, b'r')
     }
 }
+
+#[cfg(not(windows))]
+#[test]
+fn writing_writable_external_memory_needs_no_protection_change() {
+    use windows_or_linux::*;
+    // Changing the protection of external memory reads the host's mappings first; a write into
+    // memory the guest can write already needs neither.
+    let e = Engine::new().unwrap();
+    let size = 0x1_0000u64;
+    let host = alloc(size as usize);
+    e.map_external(host, size, Prot::RW).unwrap();
+    e.fail_next_host_query();
+    e.write(host + 8, &[0x5A]).unwrap();
+    assert_eq!(unsafe { *((host + 8) as *const u8) }, 0x5A);
+    e.unmap(host).unwrap();
+    free(host, size as usize);
+}

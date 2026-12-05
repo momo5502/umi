@@ -19,7 +19,7 @@ pub struct Space {
     pins: BTreeMap<u64, u64>,
     /// Address space `disown` handed to the embedder (start -> end), taken back by `reclaim`.
     handed: BTreeMap<u64, u64>,
-    fail_next_query: bool,
+    fail_next_query: core::sync::atomic::AtomicBool,
 }
 
 fn errno() -> u32 {
@@ -302,8 +302,15 @@ impl Space {
         true
     }
 
+    fn host_areas(&self, lo: u64, hi: u64) -> Option<Vec<(u64, u64, i32, bool)>> {
+        if self.fail_next_query.swap(false, core::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        host_areas(lo, hi)
+    }
+
     pub(crate) fn fail_next_host_query(&mut self) {
-        self.fail_next_query = true;
+        self.fail_next_query.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether `disown` would succeed: every reservation there lies inside the range and holds no
@@ -325,8 +332,7 @@ impl Space {
             self.handed.range(..end).filter(|(_, &e)| e > addr).map(|(&b, &e)| (b.max(addr), e.min(end))).collect();
         let mut leftovers = Vec::new();
         for (b, e) in handed {
-            let areas = if std::mem::take(&mut self.fail_next_query) { None } else { host_areas(b, e) };
-            let areas = areas.ok_or(MemError("reading /proc/self/maps failed", 0))?;
+            let areas = self.host_areas(b, e).ok_or(MemError("reading /proc/self/maps failed", 0))?;
             leftovers.extend(areas.into_iter().filter(|&(_, _, prot, private_anonymous)| prot == libc::PROT_NONE && private_anonymous));
         }
         for (s, t, _, _) in leftovers {
@@ -364,7 +370,7 @@ impl Space {
                     restore.push((p, a + n, libc::PROT_NONE));
                 }
             } else {
-                let areas = host_areas(a, a + n).ok_or(MemError("reading /proc/self/maps failed", 0))?;
+                let areas = self.host_areas(a, a + n).ok_or(MemError("reading /proc/self/maps failed", 0))?;
                 restore.extend(areas.into_iter().map(|(s, t, old, _)| (s, t, old)));
             }
         }
