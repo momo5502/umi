@@ -104,8 +104,9 @@ impl Engine {
     /// Reentrant, and free for the thread that holds it exclusively.
     pub(crate) fn epoch_read(&self) -> EpochRead<'_> {
         let me = thread_token();
-        if self.epoch_holder.load(Ordering::SeqCst) == me || EPOCH_DEPTH.with(|d| d.get()) > 0 {
-            EPOCH_DEPTH.with(|d| d.set(d.get() + 1));
+        let key = self as *const Engine as usize;
+        if self.epoch_holder.load(Ordering::SeqCst) == me || EPOCH_HELD.with(|h| h.borrow().contains(&key)) {
+            EPOCH_HELD.with(|h| h.borrow_mut().push(key));
             return EpochRead { engine: self, counted: false };
         }
         loop {
@@ -118,23 +119,27 @@ impl Engine {
             }
             self.epoch_readers.fetch_sub(1, Ordering::SeqCst);
         }
-        EPOCH_DEPTH.with(|d| d.set(d.get() + 1));
+        EPOCH_HELD.with(|h| h.borrow_mut().push(key));
         EpochRead { engine: self, counted: true }
     }
 
-    /// Take the memory-watch epoch exclusively for this thread. The caller then quiesces its peers.
-    pub(crate) fn epoch_acquire(&self) {
+    /// Take the memory-watch epoch exclusively for this thread until the guard drops. The caller
+    /// then quiesces its peers.
+    pub(crate) fn epoch_acquire(self: &Arc<Self>) -> EpochGuard {
         let me = thread_token();
         while self.epoch_holder.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             std::thread::yield_now();
         }
+        let guard = EpochGuard { engine: self.clone() };
         while self.epoch_readers.load(Ordering::SeqCst) != 0 {
             std::thread::yield_now();
         }
+        guard
     }
 
-    pub(crate) fn epoch_release(&self) {
-        self.epoch_holder.store(0, Ordering::SeqCst);
+    /// Whether `[addr, addr+len)` lies in guest mappings.
+    pub(crate) fn is_mapped(&self, addr: u64, len: u64) -> bool {
+        Self::walk(&self.maps.read().unwrap(), addr, len).is_some()
     }
 
     /// Another thread holds the epoch: a vCPU must not enter its cache.
@@ -645,7 +650,8 @@ impl Engine {
 }
 
 thread_local! {
-    static EPOCH_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    /// Engines whose memory-watch epoch this thread holds shared (once per nested hold).
+    static EPOCH_HELD: core::cell::RefCell<Vec<usize>> = const { core::cell::RefCell::new(Vec::new()) };
     static TOKEN: u8 = const { 0 };
 }
 
@@ -661,10 +667,27 @@ pub(crate) struct EpochRead<'a> {
 
 impl Drop for EpochRead<'_> {
     fn drop(&mut self) {
-        EPOCH_DEPTH.with(|d| d.set(d.get() - 1));
+        let key = self.engine as *const Engine as usize;
+        EPOCH_HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(i) = h.iter().rposition(|&k| k == key) {
+                h.remove(i);
+            }
+        });
         if self.counted {
             self.engine.epoch_readers.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+}
+
+/// The memory-watch epoch, held exclusively.
+pub(crate) struct EpochGuard {
+    engine: Arc<Engine>,
+}
+
+impl Drop for EpochGuard {
+    fn drop(&mut self) {
+        self.engine.epoch_holder.store(0, Ordering::SeqCst);
     }
 }
 
@@ -752,8 +775,14 @@ struct MemStep {
     pc: u64,
     mode: Mode,
     cont: usize,
+    /// The instruction's block was reported to a basic-block hook.
+    reported: bool,
     /// The instruction's watched writes, captured after it completes.
     writes: Vec<(u64, usize)>,
+    /// A watched read couldn't be captured (the instruction is expected to fault).
+    lost: bool,
+    /// Held until the step is over (also on unwinding).
+    _epoch: EpochGuard,
 }
 
 #[derive(Clone, Copy)]
@@ -762,6 +791,7 @@ struct MemResume {
     mode: Mode,
     next: u64,
     cont: usize,
+    reported: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -769,6 +799,7 @@ struct MemRetry {
     pc: u64,
     mode: Mode,
     cont: usize,
+    reported: bool,
     skip_mem: bool,
 }
 
@@ -1295,14 +1326,16 @@ impl Vcpu {
         self.watch[kind as usize].iter().any(|&(s, e)| addr < e && s < end)
     }
 
-    /// Append an event with the guest bytes at `[addr, addr+size)` (unreadable: no event).
-    fn capture(&mut self, kind: MemAccess, addr: u64, size: usize) {
+    /// Append an event with the guest bytes at `[addr, addr+size)`; false if they can't be read.
+    fn capture(&mut self, kind: MemAccess, addr: u64, size: usize) -> bool {
         let off = self.mem_data.len();
         self.mem_data.resize(off + size, 0);
         if self.engine.read_inner(addr, &mut self.mem_data[off..]).is_ok() {
             self.mem_events.push((kind, addr, size, off));
+            true
         } else {
             self.mem_data.truncate(off);
+            false
         }
     }
 
@@ -1310,17 +1343,25 @@ impl Vcpu {
     fn finish_mem_step(&mut self, tf: bool) -> Exit {
         let step = self.mem_step.take().expect("a memory step");
         let next = self.state().rip;
+        let mut lost = step.lost;
         for &(addr, size) in &step.writes {
-            self.capture(MemAccess::Write, addr, size);
+            lost |= !self.capture(MemAccess::Write, addr, size);
         }
-        self.engine.epoch_release();
+        let (pc, mode, cont, reported) = (step.pc, step.mode, step.cont, step.reported);
+        drop(step); // leaves the epoch
         self.stats.mem_events += self.mem_events.len() as u64;
-        self.state_mut().rip = step.pc;
-        self.mem_resume = Some(MemResume { pc: step.pc, mode: step.mode, next, cont: step.cont });
+        self.state_mut().rip = pc;
+        self.mem_resume = Some(MemResume { pc, mode, next, cont, reported });
         if tf {
-            self.pending_exit = Some(Exit::SingleStep { pc: step.pc, next });
+            self.pending_exit = Some(Exit::SingleStep { pc, next });
         }
-        Exit::Memory { pc: step.pc, next }
+        if lost {
+            // It completed, but an event would be missing: never report it incomplete.
+            self.mem_events.clear();
+            self.mem_data.clear();
+            return Exit::Unsupported { pc, reason: "memory watch: the bytes of a watched access could not be read" };
+        }
+        Exit::Memory { pc, next }
     }
 
     /// Make `insn` exit with `Exit::Trap` instead of executing natively.
@@ -1665,11 +1706,10 @@ impl Vcpu {
         let exit = self.run_inner();
         // A watched instruction that didn't complete (a fault, a stop at its entry): no events.
         if let Some(step) = self.mem_step.take() {
-            self.engine.epoch_release();
             self.mem_events.clear();
             self.mem_data.clear();
             if matches!(exit, Exit::Stopped) {
-                self.mem_retry = Some(MemRetry { pc: step.pc, mode: step.mode, cont: step.cont, skip_mem: false });
+                self.mem_retry = Some(MemRetry { pc: step.pc, mode: step.mode, cont: step.cont, reported: step.reported, skip_mem: false });
             }
         }
         self.stats.unlinked_by_peers = self.shared.unlinked.load(Ordering::Relaxed);
@@ -1720,13 +1760,13 @@ impl Vcpu {
             if (self.state().rip, self.mode) == (r.pc, r.mode) {
                 self.state_mut().rip = r.next;
                 if r.cont > 0 {
-                    temp = Some(Temp { skip_block_hook: true, ..Temp::new(r.cont) });
-                }
-                if let Some(e) = self.pending_exit.take() {
-                    return e;
+                    temp = Some(Temp { skip_block_hook: r.reported, ..Temp::new(r.cont) });
                 }
             }
-            self.pending_exit = None;
+            // The trap of the completed instruction is owed wherever execution continues.
+            if let Some(Exit::SingleStep { pc, .. }) = self.pending_exit.take() {
+                return Exit::SingleStep { pc, next: self.state().rip };
+            }
         }
         loop {
             // A watched instruction must complete through its one-instruction step block.
@@ -1779,7 +1819,7 @@ impl Vcpu {
             }
             if let Some(r) = self.mem_retry.take() {
                 if (r.pc, r.mode) == (pc, mode) {
-                    temp = Some(Temp { skip_hook: true, skip_block_hook: true, skip_mem: r.skip_mem, ..Temp::new(r.cont + 1) });
+                    temp = Some(Temp { skip_hook: true, skip_block_hook: r.reported, skip_mem: r.skip_mem, ..Temp::new(r.cont + 1) });
                 }
             }
             // After a block hook: continue into the block, unless the hook moved `rip`, replaced the
@@ -1960,7 +2000,7 @@ impl Vcpu {
                             });
                             return Exit::Block { pc, size, insns };
                         }
-                        SiteKind::MemWatch { ins, tail, cont } => {
+                        SiteKind::MemWatch { ins, tail, cont, reported } => {
                             let pc = ins.ip();
                             self.state_mut().rip = pc;
                             // Nothing from `ins` on has run.
@@ -1974,22 +2014,28 @@ impl Vcpu {
                             let mode = self.mode;
                             if !accesses.iter().any(|&a| self.watched(a)) {
                                 // Nothing watched: run it and the rest of its block.
-                                self.mem_retry = Some(MemRetry { pc, mode, cont, skip_mem: true });
+                                self.mem_retry = Some(MemRetry { pc, mode, cont, reported, skip_mem: true });
                                 continue;
                             }
+                            let hits: Vec<Access_> = accesses.iter().copied().filter(|&a| self.watched(a)).collect();
+                            // Host memory outside the guest mappings (host code data) can't be
+                            // captured: say so before running anything.
+                            if hits.iter().any(|&(_, a, n)| !self.engine.is_mapped(a, n as u64) && memory::host_readable(a, n as u64)) {
+                                return Exit::Unsupported { pc, reason: "memory watch: a watched access outside guest mappings" };
+                            }
                             // Quiesce everyone else, capture what it reads, run it alone.
-                            self.engine.epoch_acquire();
+                            let epoch = self.engine.epoch_acquire();
                             self.engine.quiesce_peers(Arc::as_ptr(&self.shared));
                             self.stats.mem_steps += 1;
                             let mut writes = Vec::new();
-                            let hits: Vec<Access_> = accesses.iter().copied().filter(|&a| self.watched(a)).collect();
+                            let mut lost = false;
                             for a in hits {
                                 match a.0 {
-                                    MemAccess::Read => self.capture(MemAccess::Read, a.1, a.2),
+                                    MemAccess::Read => lost |= !self.capture(MemAccess::Read, a.1, a.2),
                                     MemAccess::Write => writes.push((a.1, a.2)),
                                 }
                             }
-                            self.mem_step = Some(MemStep { pc, mode, cont, writes });
+                            self.mem_step = Some(MemStep { pc, mode, cont, reported, writes, lost, _epoch: epoch });
                             temp = Some(Temp { skip_hook: true, skip_block_hook: true, skip_mem: true, step: true, ..Temp::new(1) });
                         }
                         SiteKind::Stop { pc } => {
@@ -2030,13 +2076,21 @@ impl Vcpu {
                             // continue at `pc` (nothing after the check point has run).
                             self.invalidate_local(lo, hi);
                             self.state_mut().rip = pc;
-                            if let Some(step) = self.mem_step.take() {
-                                // The watched instruction's code changed before it ran: check it again.
-                                self.engine.epoch_release();
-                                self.mem_events.clear();
-                                self.mem_data.clear();
-                                self.mem_retry = Some(MemRetry { pc: step.pc, mode: step.mode, cont: step.cont, skip_mem: false });
-                                continue;
+                            if self.mem_step.is_some() {
+                                if entry {
+                                    // The watched instruction's code changed before it ran: check
+                                    // it again.
+                                    let step = self.mem_step.take().expect("a memory step");
+                                    self.mem_events.clear();
+                                    self.mem_data.clear();
+                                    self.mem_retry =
+                                        Some(MemRetry { pc: step.pc, mode: step.mode, cont: step.cont, reported: step.reported, skip_mem: false });
+                                    continue;
+                                }
+                                // It retired (its store changed code): report it once.
+                                self.stats.post_store_check_exits += 1;
+                                self.refund(tail);
+                                return self.finish_mem_step(tf);
                             }
                             if entry {
                                 // Before the budget charge and before any guest instruction: just

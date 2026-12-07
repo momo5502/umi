@@ -67,8 +67,9 @@ pub enum SiteKind {
     BlockHook { pc: u64, size: u32, insns: u32, body: u64 },
     /// Memory watch: the instruction `ins` may access watched memory. Nothing of it has run.
     /// `tail`: charged guest instructions of the block from `ins` on (0 for an uncounted block);
-    /// `cont`: guest instructions of the block after `ins`.
-    MemWatch { ins: Instruction, tail: usize, cont: usize },
+    /// `cont`: guest instructions of the block after `ins`; `reported`: the block was reported
+    /// to a basic-block hook.
+    MemWatch { ins: Instruction, tail: usize, cont: usize, reported: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -331,7 +332,9 @@ impl<'a> Em<'a> {
 
     /// Leave before `ins` for the dispatcher to check its accesses against the watched ranges.
     fn mem_watch_site(&mut self, ins: &Instruction) {
-        self.site(ins.ip(), SiteKind::MemWatch { ins: *ins, tail: 0, cont: 0 });
+        // A block that skips its hook was reported before (it continues a reported block).
+        let reported = self.env.policy.block_hook || self.env.skip_block_hook;
+        self.site(ins.ip(), SiteKind::MemWatch { ins: *ins, tail: 0, cont: 0, reported });
     }
 
     /// Before an instruction with one explicit memory operand: leave through a `MemWatch` site if
@@ -1317,10 +1320,9 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
             match mem_class(&ins) {
                 MemClass::None => {}
                 MemClass::Guarded => em.mem_guard(&ins),
-                MemClass::Exit => {
-                    em.mem_watch_site(&ins);
-                    break;
-                }
+                // The block goes on as without the watch (its extent is what a block hook
+                // reports); the dispatcher continues after the site in a temporary block.
+                MemClass::Exit => em.mem_watch_site(&ins),
             }
         }
         if is_far(&ins) {
@@ -1619,7 +1621,7 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     }
     for (kind, id) in &em.exits {
         let mut kind = *kind;
-        if let SiteKind::MemWatch { ins, tail, cont } = &mut kind {
+        if let SiteKind::MemWatch { ins, tail, cont, .. } = &mut kind {
             let pc = ins.ip();
             *tail = if counted { guest_pcs.iter().filter(|&&g| g >= pc).count() } else { 0 };
             *cont = guest_pcs.iter().filter(|&&g| g > pc).count();

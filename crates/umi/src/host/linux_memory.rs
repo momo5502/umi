@@ -187,6 +187,33 @@ pub fn host_executable(addr: u64, len: u64) -> bool {
     false
 }
 
+/// Whether `[addr, addr+len)` is mapped, host-readable memory.
+pub fn host_readable(addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    if len == 0 {
+        return true;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return false };
+    let mut current = addr;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else { continue };
+        let Some((lo, hi)) = range.split_once('-') else { continue };
+        let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
+        if hi <= current {
+            continue;
+        }
+        if lo > current || perms.as_bytes().first() != Some(&b'r') {
+            return false;
+        }
+        current = hi.min(end);
+        if current == end {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn flush_icache(_addr: u64, _size: usize) {
     // x86 has coherent instruction and data caches; the compiler barrier orders patch stores.
     compiler_fence(Ordering::SeqCst);

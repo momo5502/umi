@@ -320,3 +320,94 @@ fn two_vcpus_hitting_watches_while_another_thread_uses_the_api() {
     done.store(true, Ordering::Release);
     assert!(api.join().unwrap() > 0);
 }
+
+#[test]
+fn a_watched_store_into_its_own_block_retires_once() {
+    // RWX code (checked): `inc dword [imm]` changes the immediate of the `mov` after it.
+    let base = 0x0FE8_0000u64;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1000, Prot::RWX).unwrap();
+    engine.map(base + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut imm = a.create_label();
+    let inc = label(&mut a);
+    a.inc(dword_ptr(imm)).unwrap();
+    let mov = label(&mut a);
+    a.db(&[0xB8]).unwrap(); // mov eax, imm32
+    a.set_label(&mut imm).unwrap();
+    a.dd(&[7]).unwrap();
+    a.syscall().unwrap();
+    let res = a.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+    engine.write(base, &res.inner.code_buffer).unwrap();
+    let (inc, mov, imm) = (res.label_ip(&inc).unwrap(), res.label_ip(&mov).unwrap(), res.label_ip(&imm).unwrap());
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    cpu.state_mut().rip = inc;
+    cpu.state_mut().gpr[reg::RSP] = base + 0x1_FF00;
+    cpu.set_memory_watch(R, &[(imm, imm + 4)]);
+    cpu.set_memory_watch(W, &[(imm, imm + 4)]);
+    cpu.set_budget(Some(100));
+    assert_eq!(cpu.run(), Exit::Memory { pc: inc, next: mov });
+    assert_eq!(events(&cpu), vec![(R, imm, 4, 7u32.to_le_bytes().to_vec()), (W, imm, 4, 8u32.to_le_bytes().to_vec())]);
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RAX], 8, "the changed code ran");
+    let mut now = [0u8; 4];
+    engine.read(imm, &mut now).unwrap();
+    assert_eq!(u32::from_le_bytes(now), 8, "the store retired once");
+    assert_eq!(cpu.stats.mem_steps, 1);
+    assert_eq!(cpu.budget_left(), Some(97), "inc, mov, syscall");
+}
+
+#[test]
+fn always_exit_classes_keep_the_logical_block_for_block_hooks() {
+    let mut g = guest(0x0FEC_0000, Mode::X64, |a| {
+        let first = label(a);
+        a.mov(edx, 1).unwrap();
+        let push = label(a);
+        a.push(qword_ptr(rbx)).unwrap();
+        let after = label(a);
+        a.add(edx, 2).unwrap();
+        a.syscall().unwrap();
+        let end = label(a);
+        a.int3().unwrap();
+        vec![first, push, after, end]
+    });
+    let [first, push, after, end] = g.at[..] else { unreachable!() };
+    g.cpu.set_memory_watch(R, &[(g.data, g.data + 8)]);
+    g.cpu.set_block_hook(true);
+    for _ in 0..2 {
+        g.cpu.state_mut().rip = first;
+        assert_eq!(g.cpu.run(), Exit::Block { pc: first, size: (end - first) as u32, insns: 4 });
+        assert_eq!(g.cpu.run(), Exit::Memory { pc: push, next: after });
+        assert!(matches!(g.cpu.run(), Exit::Syscall { .. }), "no block at the continuation");
+        assert_eq!(g.cpu.state().gpr[reg::RDX], 3);
+    }
+    // A block hook enabled from the memory exit reports the continuation.
+    g.cpu.set_block_hook(false);
+    g.cpu.state_mut().rip = first;
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: push, next: after });
+    g.cpu.set_block_hook(true);
+    assert_eq!(g.cpu.run(), Exit::Block { pc: after, size: (end - after) as u32, insns: 2 });
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+}
+
+#[test]
+fn the_single_step_trap_is_owed_after_a_redirect() {
+    let mut g = guest(0x0FF0_0000, Mode::X64, |a| {
+        let load = label(a);
+        a.mov(rax, qword_ptr(rbx)).unwrap();
+        let next = label(a);
+        a.syscall().unwrap();
+        let other = label(a);
+        a.nop().unwrap();
+        a.syscall().unwrap();
+        vec![load, next, other]
+    });
+    let [load, next, other] = g.at[..] else { unreachable!() };
+    g.cpu.set_memory_watch(R, &[(g.data, g.data + 8)]);
+    g.cpu.state_mut().rflags |= 0x100;
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: load, next });
+    g.cpu.state_mut().rip = other;
+    assert_eq!(g.cpu.run(), Exit::SingleStep { pc: load, next: other });
+    assert_eq!(g.cpu.state().rip, other, "the target hasn't run yet");
+    assert_eq!(g.cpu.run(), Exit::SingleStep { pc: other, next: other + 1 });
+}
