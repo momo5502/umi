@@ -72,6 +72,9 @@ doc is updated with the results.
 - [x] Hooks: exec address/range, global per-instruction, removal at the hook exit; exact budget; async stop (M4).
 - [x] Basic-block hooks: `set_block_hook` → `Exit::Block { pc, size, insns }` at every block entry that passes
       its stop/budget/source checks; no path into a block bypasses it (m17).
+- [x] Memory read/write hooks: `set_memory_watch` → `Exit::Memory { pc, next }` after the instruction with
+      `memory_events()`; every access class (REP, ENTER, emulated far/segment/flags, x87/XSAVE state,
+      masked moves, gathers/scatters), exclusions in ARCHITECTURE §12 (m18, m19).
 - [x] ~~C ABI + C++ header~~: out of scope for umi (momo). A draft lived in commit 95249fb and was removed;
       bindings belong to sogen's umi backend.
 - [~] Runner + test suite: `umi-run` runs raw x64/x86 blobs (budget, trace, syscall continue). Open:
@@ -87,7 +90,7 @@ doc is updated with the results.
   fixup for fnstenv/fnsave/fxsave*/xsave* (guest PC instead of the cache address), incl. remapping the
   saved FIP before every flush; single-stepped REP one iteration per step; multi-vCPU coherence (code
   changes suspend the other vCPUs, unlink their direct links and reset their IBL tables); basic-block
-  hooks. Still open: memory-access hooks.
+  hooks; memory read/write hooks.
 - P3: Linux host complete; FreeBSD/PS5 planned.
 
 ## Open items

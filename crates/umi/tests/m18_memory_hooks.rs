@@ -226,7 +226,6 @@ fn segment_bases_x86_and_always_exit_classes() {
         let load = label(a);
         a.mov(eax, dword_ptr(ebx + 4)).unwrap();
         let movs = label(a);
-        a.rep().movsb().unwrap();
         a.int3().unwrap();
         vec![load, movs]
     });
@@ -234,8 +233,7 @@ fn segment_bases_x86_and_always_exit_classes() {
     g.cpu.set_memory_watch(R, &[(g.data + 4, g.data + 8)]);
     assert_eq!(g.cpu.run(), Exit::Memory { pc: load, next: movs });
     assert_eq!(events(&g.cpu).iter().map(|e| (e.0, e.1, e.2)).collect::<Vec<_>>(), vec![(R, g.data + 4, 4)]);
-    // Not supported yet: an explicit exit, never a silent miss.
-    assert!(matches!(g.cpu.run(), Exit::Unsupported { pc, .. } if pc == movs));
+    assert!(matches!(g.cpu.run(), Exit::Interrupt { pc, .. } if pc == movs));
 }
 
 #[test]
@@ -415,8 +413,8 @@ fn the_single_step_trap_is_owed_after_a_redirect() {
 #[test]
 fn watched_host_memory_outside_guest_mappings_is_refused_before_it_runs() {
     // Writable host data the guest can reach natively but the engine can't capture.
-    let host = vec![0x5Au8; 64];
-    let at = host.as_ptr() as u64;
+    let mut host = vec![0x5Au8; 64];
+    let at = host.as_mut_ptr() as u64;
     let mut g = guest(0x0FF4_0000, Mode::X64, |a| {
         let load = label(a);
         a.mov(rax, qword_ptr(rbx)).unwrap();

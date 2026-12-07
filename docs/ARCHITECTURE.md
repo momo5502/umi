@@ -20,7 +20,7 @@ translate across ISAs.
 - Guest memory mapping at identity addresses, protection, and invalidation.
 - An exit-based run loop: syscall, interrupt, fault, trapped instruction, hook, budget, stop.
 - Selective instrumentation: address/range hooks, a global per-instruction hook (slow mode), basic-block
-  hooks, and later memory-access hooks plus an instrumentation API.
+  hooks, memory read/write hooks, and later an instrumentation API.
 - A pure Rust library. C/C++ bindings belong to the embedder (sogen's umi backend).
 
 **Out of scope (embedder responsibilities)**
@@ -306,9 +306,49 @@ of vCPUs.
 | trapped instructions | an exit instead of cpuid/rdtsc/rdtscp/xgetbv | `set_trap(insn, true)` → `Exit::Trap` |
 | single-step (virtual TF) | one-instruction blocks, no links or IBL hits; REP one iteration per step | guest TF or embedder-set TF → `Exit::SingleStep` |
 | basic-block hooks | an exit at every block entry that passes its stop/budget/source checks | `set_block_hook(true)` → `Exit::Block { pc, size, insns }`; the next run continues into the block without re-firing, unless the embedder moved `rip` |
-| memory read/write hooks | not implemented yet | |
+| memory read/write hooks | an inline page check before single-operand accesses, a dispatcher exit before other accessing instructions; a watched instruction runs alone | `set_memory_watch(kind, ranges)` → `Exit::Memory { pc, next }` after the instruction, `memory_events()` lists its watched accesses |
 
 Policy changes flush the cache. Hooks can be removed at their exit.
+
+### Memory hooks
+
+`set_memory_watch(MemAccess::Read | Write, &[(start, end)])` replaces the watched half-open ranges of one
+kind (empty ranges never match, ends saturate). Only turning watching on or off as a whole flushes
+translations.
+
+- **Matching.** An access is reported whole, once, if any of its bytes overlaps a watched range of its
+  kind.
+- **Timing.** Reports come *after* the instruction completed, unlike Unicorn's pre-write callbacks:
+  registers and memory are as after it, `rip == pc`, and the next run continues at `next`. Changing
+  `rip` (to anything but `pc`) redirects. An owed single-step trap follows (`Exit::SingleStep { pc, next }`,
+  `next` being where execution continues). The instruction is charged to the budget once.
+- **Data.** Reads carry the bytes the instruction consumed (captured before it ran, with what an earlier
+  write of the same instruction put there); writes carry the bytes committed. An RMW reports its read, then
+  its write. A failed `cmpxchg*` reports the write-back of the unchanged bytes. LOCK and `xchg` stay one
+  native atomic operation.
+- **Mechanism.** The translator checks single explicit operands against a per-vCPU watched-page table
+  (direct-mapped; collisions and huge ranges only cause false positives) and sends every other accessing
+  instruction to the dispatcher, which plans the exact accesses from the CPU state (iced instruction info).
+  On a hit it takes the engine's memory-watch epoch exclusively (memory API calls hold it shared), quiesces
+  the other vCPUs, refuses host memory outside guest mappings (`Exit::Unsupported` before anything ran),
+  captures the reads, runs the original instruction alone as a one-instruction step, then captures the
+  writes.
+- **Order and partial completion.** Accesses are reported in architectural order (ENTER: push, frame
+  pointer copies, push). REP string instructions run one iteration per step: each element is reported;
+  a long REP is reported in parts (`next == pc`); after a fault, the completed elements are reported
+  first (`next == pc`) and the next run faults with nothing. Gathers and scatters report the lanes that
+  completed (their mask bits cleared) the same way.
+- **Masked accesses.** MASKMOV*, VMASKMOV*/VPMASKMOV* and AVX-512 masked moves (moves, conversions,
+  broadcasts, compress/expand) report only the enabled elements, gathers and scatters one access per
+  enabled lane in lane order.
+- **Conservative exception.** XSAVE/XSAVEOPT/XSAVEC (and XRSTOR*) report the requested-feature component
+  regions in the instruction's layout (standard or compacted) plus the header, the legacy area whole,
+  with their final bytes, whether or not XSAVEOPT's optimizations skipped a component.
+- **Not supported** (`Exit::Unsupported` while watching): VIA PadLock and Zhaoxin GMI instructions (#UD on
+  Intel/AMD), AMD LWP, RDMSRLIST/WRMSRLIST and PBNDKB (CPL 0), AMX tile loads/stores (footprint from the
+  tile configuration), and AVX-512 masked instructions with a memory operand other than the masked moves
+  above (whether masked-off elements are read depends on the instruction's exception class). The list is
+  checked against iced's whole instruction table (`translate::mem_class_tests`).
 
 ## 13. API (Rust)
 
@@ -327,6 +367,7 @@ loop {
         Exit::Fault { pc, fault } => { /* rip == pc: fix and retry, or deliver */ }
         Exit::Hook { pc } | Exit::Trap { .. } | Exit::SingleStep { .. } => {}
         Exit::Block { pc, size, insns } => { /* rip == pc: the next run continues into the block */ }
+        Exit::Memory { pc, next } => { for e in cpu.memory_events() { /* e.kind, e.addr, e.size, e.data */ } }
         Exit::SegmentLoad { seg, selector, .. } => { /* set fs_base/gs_base */ }
         Exit::Unsupported { pc, reason } => break,
         Exit::BudgetExhausted | Exit::Stopped => break,
@@ -343,6 +384,7 @@ crates/umi/
   src/stubs.rs   generated enter/exit stubs
   src/translate.rs  decode, copy/rewrite, recovery metadata
   src/engine.rs  Engine (guest memory, invalidation) and Vcpu (caches, dispatcher, emulated insns)
+  src/memwatch.rs  memory hooks: access planning and the watched-instruction step
   src/bin/umi-run.rs  raw-blob runner
   examples/bench.rs   end-to-end benchmark
   tests/         m* (feature tests) and review_* (omp-agent's independent tests)
@@ -363,7 +405,7 @@ bench/qbdi/      QBDI baseline
   exact budget and SMC, plus the runner test suite.
 - **P2.** Traces, a return predictor, multi-vCPU, memory and basic-block hooks, and an instrumentation API.
   Done: IBL target check in a per-block prologue, virtual TF, x87 FIP fixup, multi-vCPU coherence,
-  per-page invalidation, basic-block hooks. Memory-access hooks are still open. See PLAN.md for the current list.
+  per-page invalidation, basic-block hooks, memory read/write hooks. See PLAN.md for the current list.
 - **P3.** The Linux host, then FreeBSD/PS5.
 
 ## 16. Prior art

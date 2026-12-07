@@ -1093,6 +1093,22 @@ pub enum MemClass {
     Exit,
 }
 
+/// Instructions with data accesses a memory watch can't follow (their footprint depends on state
+/// it doesn't model), and that a supported host doesn't run in user mode anyway.
+pub fn mem_watch_exclusion(ins: &Instruction) -> Option<&'static str> {
+    use Mnemonic::*;
+    match ins.mnemonic() {
+        // VIA PadLock / Zhaoxin: #UD on Intel and AMD.
+        Xstore | Xstore_alt | Xcryptecb | Xcryptcbc | Xcryptctr | Xcryptcfb | Xcryptofb | Xsha1 | Xsha256 | Xsha512 | Xsha512_alt | Montmul
+        | Ccs_hash | Ccs_encrypt => Some("memory watch: VIA/Zhaoxin instruction"),
+        // AMD LWP (removed from current CPUs), and CPL 0 only.
+        Llwpcb | Rdmsrlist | Wrmsrlist | Pbndkb => Some("memory watch: privileged or obsolete instruction"),
+        // AMX: rows and stride come from the tile configuration.
+        Tileloadd | Tileloaddt1 | Tilestored => Some("memory watch: AMX tile load/store"),
+        _ => None,
+    }
+}
+
 /// The data accesses an instruction makes (iced's instruction info: explicit and implicit).
 pub fn data_accesses(ins: &Instruction) -> Vec<iced_x86::UsedMemory> {
     use Mnemonic::*;
@@ -1114,7 +1130,11 @@ pub fn mem_class(ins: &Instruction) -> MemClass {
     let explicit = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory);
     let segment_register = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register());
     let size = ins.memory_size().size();
+    // The guard recomputes the address with LEA: a GPR index only (not XLAT's AL).
+    let index = ins.memory_index();
+    let lea_index = index == Register::None || index.is_gpr32() || index.is_gpr64();
     if ins.flow_control() == FlowControl::Next
+        && lea_index
         && accesses.len() == 1
         && explicit
         && !ins.is_vsib()
@@ -1419,7 +1439,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
 
         // Single-stepping a REP string instruction: one iteration per step, like the hardware.
-        if policy.single_step && (ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix()) && ins.is_string_instruction() {
+        if (policy.single_step || env.step) && (ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix()) && ins.is_string_instruction() {
             em.rep_step(&ins);
             break;
         }
@@ -1676,6 +1696,23 @@ mod mem_class_tests {
                 K::mem_vsib32z | K::mem_vsib64z => Some(Register::ZMM1),
                 _ => None,
             };
+            // Implicit string and table operands.
+            let implicit = match kind {
+                K::seg_rSI => Some(OpKind::MemorySegRSI),
+                K::es_rDI => Some(OpKind::MemoryESRDI),
+                K::seg_rDI => Some(OpKind::MemorySegRDI),
+                _ => None,
+            };
+            if let Some(k) = implicit {
+                ins.set_op_kind(i, k);
+                continue;
+            }
+            if kind == K::seg_rBX_al {
+                ins.set_op_kind(i, OpKind::Memory);
+                ins.set_memory_base(Register::RBX);
+                ins.set_memory_index(Register::AL);
+                continue;
+            }
             if matches!(kind, K::mem | K::mem_offs | K::mem_mpx | K::mem_mib | K::sibmem) || vsib.is_some() {
                 ins.set_op_kind(i, OpKind::Memory);
                 ins.set_memory_base(Register::RAX);
@@ -1707,9 +1744,21 @@ mod mem_class_tests {
             }
             let ins = sample(code);
             let accesses = data_accesses(&ins);
+            // Accesses of a size iced can't tell need their own footprint (the XSAVE family) or
+            // a documented exclusion.
+            if accesses.iter().any(|m| m.memory_size().size() == 0) {
+                use Mnemonic::*;
+                let xsave = matches!(
+                    ins.mnemonic(),
+                    Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64 | Xsaves | Xsaves64 | Xrstor | Xrstor64 | Xrstors | Xrstors64
+                );
+                assert!(xsave || mem_watch_exclusion(&ins).is_some(), "{code:?}: an access of unknown size");
+            }
             let class = mem_class(&ins);
             counts[class as usize] += 1;
             let explicit = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory);
+            let implicit_operand = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::MemorySegRDI));
+            assert!(!implicit_operand || !accesses.is_empty(), "{code:?}: an implicit memory operand without an access");
             assert_eq!(class == MemClass::None, accesses.is_empty(), "{code:?}");
             if explicit && accesses.is_empty() {
                 no_access.push(ins.mnemonic());
@@ -1717,6 +1766,8 @@ mod mem_class_tests {
             if class == MemClass::Guarded {
                 assert!(explicit && accesses.len() == 1 && ins.flow_control() == FlowControl::Next, "{code:?}");
                 assert!(!ins.is_vsib() && !ins.is_string_instruction() && ins.memory_size().size() > 0, "{code:?}");
+                let index = ins.memory_index();
+                assert!(index == Register::None || index.is_gpr32() || index.is_gpr64(), "{code:?}");
             }
             // Implicit stack, string and table accesses always exit to the dispatcher.
             if accesses.len() > 1 || ins.is_string_instruction() || ins.is_stack_instruction() {
