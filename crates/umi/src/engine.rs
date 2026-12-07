@@ -137,9 +137,20 @@ impl Engine {
         guard
     }
 
-    /// Whether `[addr, addr+len)` lies in guest mappings.
-    pub(crate) fn is_mapped(&self, addr: u64, len: u64) -> bool {
-        Self::walk(&self.maps.read().unwrap(), addr, len).is_some()
+    /// Whether any page of `[addr, addr+len)` outside guest mappings is host memory.
+    pub(crate) fn host_only(&self, addr: u64, len: u64) -> bool {
+        let maps = self.maps.read().unwrap();
+        let last = addr.saturating_add(len.max(1) - 1) & !(PAGE - 1);
+        let mut page = addr & !(PAGE - 1);
+        loop {
+            if Self::walk(&maps, page, 1).is_none() && memory::host_mapped(page, PAGE) {
+                return true;
+            }
+            if page >= last {
+                return false;
+            }
+            page += PAGE;
+        }
     }
 
     /// Another thread holds the epoch: a vCPU must not enter its cache.
@@ -779,7 +790,7 @@ struct MemStep {
     reported: bool,
     /// The instruction's watched writes, captured after it completes.
     writes: Vec<(u64, usize)>,
-    /// A watched read couldn't be captured (the instruction is expected to fault).
+    /// A watched read couldn't be captured: its memory isn't mapped, so the instruction faults.
     lost: bool,
     /// Held until the step is over (also on unwinding).
     _epoch: EpochGuard,
@@ -1347,6 +1358,9 @@ impl Vcpu {
         for &(addr, size) in &step.writes {
             lost |= !self.capture(MemAccess::Write, addr, size);
         }
+        // Watched bytes outside guest mappings were refused before the step, and the mappings
+        // couldn't change during it: a completed instruction's accesses are all capturable.
+        assert!(!lost, "umi: a completed watched instruction's access could not be captured");
         let (pc, mode, cont, reported) = (step.pc, step.mode, step.cont, step.reported);
         drop(step); // leaves the epoch
         self.stats.mem_events += self.mem_events.len() as u64;
@@ -1354,12 +1368,6 @@ impl Vcpu {
         self.mem_resume = Some(MemResume { pc, mode, next, cont, reported });
         if tf {
             self.pending_exit = Some(Exit::SingleStep { pc, next });
-        }
-        if lost {
-            // It completed, but an event would be missing: never report it incomplete.
-            self.mem_events.clear();
-            self.mem_data.clear();
-            return Exit::Unsupported { pc, reason: "memory watch: the bytes of a watched access could not be read" };
         }
         Exit::Memory { pc, next }
     }
@@ -2018,14 +2026,16 @@ impl Vcpu {
                                 continue;
                             }
                             let hits: Vec<Access_> = accesses.iter().copied().filter(|&a| self.watched(a)).collect();
-                            // Host memory outside the guest mappings (host code data) can't be
-                            // captured: say so before running anything.
-                            if hits.iter().any(|&(_, a, n)| !self.engine.is_mapped(a, n as u64) && memory::host_readable(a, n as u64)) {
-                                return Exit::Unsupported { pc, reason: "memory watch: a watched access outside guest mappings" };
-                            }
-                            // Quiesce everyone else, capture what it reads, run it alone.
+                            // Quiesce everyone else (the epoch also keeps the mappings as they are).
                             let epoch = self.engine.epoch_acquire();
                             self.engine.quiesce_peers(Arc::as_ptr(&self.shared));
+                            // Every byte of a watched access is either in guest mappings (always
+                            // capturable) or not host memory at all (the instruction faults). Host
+                            // memory outside guest mappings can't be captured: refuse it before
+                            // anything runs.
+                            if hits.iter().any(|&(_, a, n)| self.engine.host_only(a, n as u64)) {
+                                return Exit::Unsupported { pc, reason: "memory watch: a watched access to host memory outside guest mappings" };
+                            }
                             self.stats.mem_steps += 1;
                             let mut writes = Vec::new();
                             let mut lost = false;

@@ -143,21 +143,21 @@ pub fn host_executable(addr: u64, len: u64) -> bool {
     true
 }
 
-/// Whether `[addr, addr+len)` is committed, host-readable memory.
-pub fn host_readable(addr: u64, len: u64) -> bool {
-    let Some(end) = addr.checked_add(len) else { return false };
+/// Whether any of `[addr, addr+len)` is committed host memory (whatever its protection).
+pub fn host_mapped(addr: u64, len: u64) -> bool {
+    let end = addr.saturating_add(len);
     let mut a = addr;
     while a < end {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-        if unsafe { VirtualQuery(a as *const _, &mut mbi, core::mem::size_of_val(&mbi)) } == 0 || mbi.State != MEM_COMMIT {
+        if unsafe { VirtualQuery(a as *const _, &mut mbi, core::mem::size_of_val(&mbi)) } == 0 {
             return false;
         }
-        if mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || mbi.Protect == 0 {
-            return false;
+        if mbi.State == MEM_COMMIT {
+            return true;
         }
-        a = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+        a = (mbi.BaseAddress as u64).saturating_add(mbi.RegionSize as u64);
     }
-    true
+    false
 }
 
 pub fn flush_icache(addr: u64, size: usize) {

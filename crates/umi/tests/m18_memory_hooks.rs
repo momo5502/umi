@@ -411,3 +411,36 @@ fn the_single_step_trap_is_owed_after_a_redirect() {
     assert_eq!(g.cpu.state().rip, other, "the target hasn't run yet");
     assert_eq!(g.cpu.run(), Exit::SingleStep { pc: other, next: other + 1 });
 }
+
+#[test]
+fn watched_host_memory_outside_guest_mappings_is_refused_before_it_runs() {
+    // Writable host data the guest can reach natively but the engine can't capture.
+    let host = vec![0x5Au8; 64];
+    let at = host.as_ptr() as u64;
+    let mut g = guest(0x0FF4_0000, Mode::X64, |a| {
+        let load = label(a);
+        a.mov(rax, qword_ptr(rbx)).unwrap();
+        let store = label(a);
+        a.mov(qword_ptr(rbx), rcx).unwrap();
+        a.syscall().unwrap();
+        vec![load, store]
+    });
+    let [load, store] = g.at[..] else { unreachable!() };
+    g.cpu.state_mut().gpr[reg::RBX] = at;
+    g.cpu.state_mut().gpr[reg::RCX] = 0x1111;
+    g.cpu.set_budget(Some(10));
+    g.cpu.set_memory_watch(R, &[(at, at + 8)]);
+    assert!(matches!(g.cpu.run(), Exit::Unsupported { pc, .. } if pc == load));
+    assert_eq!((g.cpu.state().rip, g.cpu.state().gpr[reg::RAX]), (load, 0), "nothing ran");
+    assert_eq!(g.cpu.budget_left(), Some(10));
+    // A watched write to it: refused, and the host bytes are untouched.
+    g.cpu.set_memory_watch(R, &[]);
+    g.cpu.set_memory_watch(W, &[(at, at + 8)]);
+    g.cpu.state_mut().rip = store;
+    assert!(matches!(g.cpu.run(), Exit::Unsupported { pc, .. } if pc == store));
+    assert_eq!(g.cpu.state().rip, store);
+    assert_eq!(host, vec![0x5Au8; 64]);
+    assert_eq!(g.cpu.stats.mem_steps, 0);
+    // The epoch was released: the API still works.
+    g.engine.write(g.data, &[1]).unwrap();
+}
