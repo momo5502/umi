@@ -700,21 +700,31 @@ impl<'a> Em<'a> {
         one.set_has_rep_prefix(false);
         one.set_has_repe_prefix(false);
         one.set_has_repne_prefix(false);
-        // The counter is RCX unless an address-size override makes it ECX (string operands via ESI/EDI).
+        // The counter follows the address size: RCX, ECX, or CX (16-bit addressing in x86 code,
+        // which keeps ECX[31:16]).
         let uses32 = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemoryESEDI | OpKind::MemorySegESI | OpKind::MemorySegEDI));
+        let uses16 = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemoryESDI | OpKind::MemorySegSI | OpKind::MemorySegDI));
         let addr64 = self.mode == Mode::X64 && !uses32;
         let repe = ins.has_repe_prefix() && matches!(ins.mnemonic(), Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
         let repne = ins.has_repne_prefix();
         let mut done = self.a.create_label();
-        self.op(pc, 0, |a| {
+        let jz = |a: &mut CodeAssembler| {
             if addr64 {
                 a.jrcxz(done).unwrap();
+            } else if uses16 {
+                // a16 o32: iced's jcxz is o16, which would truncate EIP.
+                a.add_instruction(Instruction::with_branch(Code::Jcxz_rel8_32, label_id(done)).unwrap()).unwrap();
             } else {
                 a.jecxz(done).unwrap();
             }
+        };
+        self.op(pc, 0, |a| {
+            jz(a);
             a.add_instruction(one).unwrap();
             if addr64 {
                 a.lea(rcx, qword_ptr(rcx - 1)).unwrap();
+            } else if uses16 {
+                a.lea(cx, ptr(ecx - 1)).unwrap();
             } else {
                 a.lea(ecx, dword_ptr(ecx - 1)).unwrap();
             }
@@ -723,11 +733,7 @@ impl<'a> Em<'a> {
             } else if repne {
                 a.je(done).unwrap(); // repne stops when ZF = 1
             }
-            if addr64 {
-                a.jrcxz(done).unwrap();
-            } else {
-                a.jecxz(done).unwrap();
-            }
+            jz(a);
         });
         self.link(pc, pc, None); // iterations remain: step again at the same instruction
         self.op(pc, 0, |a| {
@@ -1106,6 +1112,74 @@ pub fn mem_watch_exclusion(ins: &Instruction) -> Option<&'static str> {
         // AMX: rows and stride come from the tile configuration.
         Tileloadd | Tileloaddt1 | Tilestored => Some("memory watch: AMX tile load/store"),
         _ => None,
+    }
+}
+
+/// The branch target a `CodeAssembler` label stands for in an `Instruction` (iced keeps it
+/// private; its `Debug` output carries it). Checked against iced's own label branches in a test.
+fn label_id(label: CodeLabel) -> u64 {
+    let text = format!("{label:?}");
+    let digits = text.split("id: ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next());
+    digits.and_then(|d| d.parse().ok()).expect("iced CodeLabel debug format")
+}
+
+#[cfg(test)]
+#[test]
+fn label_id_matches_iced_label_branches() {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let _ = a.create_label();
+    let mut l = a.create_label();
+    a.jcxz(l).unwrap();
+    a.add_instruction(Instruction::with_branch(Code::Jcxz_rel8_32, label_id(l)).unwrap()).unwrap();
+    a.set_label(&mut l).unwrap();
+    a.nop().unwrap();
+    let ins = a.instructions();
+    assert_eq!(ins[0].near_branch_target(), ins[1].near_branch_target());
+    // iced's jcxz is o16 (66 67 E3: a taken branch truncates EIP); ours is a16 o32 (67 E3), and
+    // both resolved to the label.
+    let bytes = a.assemble(0x1000).unwrap();
+    assert_eq!(bytes, [0x66, 0x67, 0xE3, 0x03, 0x67, 0xE3, 0x00, 0x90]);
+}
+
+/// How a memory watch treats an opmasked (AVX-512) instruction with a memory operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskedMem {
+    /// Element-wise moves (scalar ones use mask bit 0).
+    Move,
+    /// Widening loads and narrowing stores: one memory element per lane.
+    Convert,
+    /// Broadcast loads: lane `i` reads memory element `i % elements`.
+    Broadcast,
+    /// Compress/expand: the first popcount(mask) memory elements.
+    Contiguous,
+    /// Gathers and scatters (lane addresses).
+    Vsib,
+    /// Not supported: whether masked-off elements are read depends on the instruction's
+    /// exception class (fault suppression), which isn't modeled.
+    Excluded,
+}
+
+pub fn masked_mem(code: Code) -> MaskedMem {
+    use Mnemonic::*;
+    use iced_x86::OpCodeOperandKind as K;
+    let info = code.op_code();
+    if (0..info.op_count()).any(|i| {
+        matches!(info.op_kind(i), K::mem_vsib32x | K::mem_vsib64x | K::mem_vsib32y | K::mem_vsib64y | K::mem_vsib32z | K::mem_vsib64z)
+    }) {
+        return MaskedMem::Vsib;
+    }
+    match code.mnemonic() {
+        Vmovaps | Vmovapd | Vmovups | Vmovupd | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovss | Vmovsd
+        | Vmovsh => MaskedMem::Move,
+        Vpmovqb | Vpmovsqb | Vpmovusqb | Vpmovqw | Vpmovsqw | Vpmovusqw | Vpmovqd | Vpmovsqd | Vpmovusqd | Vpmovdb | Vpmovsdb | Vpmovusdb
+        | Vpmovdw | Vpmovsdw | Vpmovusdw | Vpmovwb | Vpmovswb | Vpmovuswb | Vpmovzxbw | Vpmovzxbd | Vpmovzxbq | Vpmovzxwd | Vpmovzxwq
+        | Vpmovzxdq | Vpmovsxbw | Vpmovsxbd | Vpmovsxbq | Vpmovsxwd | Vpmovsxwq | Vpmovsxdq => MaskedMem::Convert,
+        Vbroadcastss | Vbroadcastsd | Vbroadcastf32x2 | Vbroadcastf32x4 | Vbroadcastf64x2 | Vbroadcastf32x8 | Vbroadcastf64x4
+        | Vbroadcasti32x2 | Vbroadcasti32x4 | Vbroadcasti64x2 | Vbroadcasti32x8 | Vbroadcasti64x4 | Vpbroadcastb | Vpbroadcastw
+        | Vpbroadcastd | Vpbroadcastq => MaskedMem::Broadcast,
+        Vcompressps | Vcompresspd | Vpcompressb | Vpcompressw | Vpcompressd | Vpcompressq | Vexpandps | Vexpandpd | Vpexpandb | Vpexpandw
+        | Vpexpandd | Vpexpandq => MaskedMem::Contiguous,
+        _ => MaskedMem::Excluded,
     }
 }
 
@@ -1797,4 +1871,36 @@ mod mem_class_tests {
         assert!(unexpected.is_empty(), "explicit memory operands iced reports no access for: {unexpected:?}");
         assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
     }
+
+    /// Every opmask-capable instruction with a memory operand is classified for memory watches
+    /// (`masked_mem`, which the planner uses). The excluded set is pinned: an iced update that adds
+    /// one fails here until it is classified.
+    #[test]
+    fn every_masked_memory_code_is_classified() {
+        let mut excluded = Vec::new();
+        let mut supported = 0;
+        for code in Code::values() {
+            let info = code.op_code();
+            if code == Code::INVALID || !info.is_instruction() || info.encoding() == iced_x86::EncodingKind::MVEX || !info.can_use_op_mask_register() {
+                continue;
+            }
+            let memory = (0..info.op_count()).any(|i| format!("{:?}", info.op_kind(i)).contains("mem"));
+            if !memory {
+                continue;
+            }
+            match masked_mem(code) {
+                MaskedMem::Excluded => excluded.push(code.mnemonic()),
+                _ => supported += 1,
+            }
+        }
+        assert!(supported > 0);
+        excluded.sort_by_key(|m| *m as u32);
+        excluded.dedup();
+        let names: Vec<String> = excluded.iter().map(|m| format!("{m:?}")).collect();
+        let digest = names.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, n| n.bytes().fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)));
+        assert_eq!((names.len(), digest), (EXCLUDED_MASKED, EXCLUDED_MASKED_DIGEST), "excluded: {names:?}");
+    }
+
+    const EXCLUDED_MASKED: usize = 499;
+    const EXCLUDED_MASKED_DIGEST: u64 = 0xd205_2481_1b5b_c165;
 }

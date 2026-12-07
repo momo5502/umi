@@ -144,17 +144,23 @@ impl Engine {
     /// Whether any page of `[addr, addr+len)` outside guest mappings is host memory.
     pub(crate) fn host_only(&self, addr: u64, len: u64) -> bool {
         let maps = self.maps.read().unwrap();
-        let last = addr.saturating_add(len.max(1) - 1) & !(PAGE - 1);
-        let mut page = addr & !(PAGE - 1);
-        loop {
-            if Self::walk(&maps, page, 1).is_none() && memory::host_mapped(page, PAGE) {
+        let end = addr.saturating_add(len.max(1));
+        let mut cur = addr & !(PAGE - 1);
+        // Walk the gaps between guest mappings (the host query steps by host regions).
+        while cur < end {
+            if let Some((&base, m)) = maps.range(..=cur).next_back() {
+                if cur < base + m.size {
+                    cur = base + m.size;
+                    continue;
+                }
+            }
+            let gap_end = maps.range(cur..).next().map_or(end, |(&b, _)| b.min(end));
+            if memory::host_mapped(cur, gap_end - cur) {
                 return true;
             }
-            if page >= last {
-                return false;
-            }
-            page += PAGE;
+            cur = gap_end;
         }
+        false
     }
 
     /// Another thread holds the epoch: a vCPU must not enter its cache.
@@ -758,7 +764,7 @@ pub struct Vcpu {
     /// watch check (it was checked and touches nothing watched).
     mem_retry: Option<MemRetry>,
     /// An exit owed after an `Exit::Memory` (the single-step trap of the same instruction).
-    pending_exit: Option<Exit>,
+    pending_exits: std::collections::VecDeque<Exit>,
     hooks: BTreeMap<u64, (u64, u64)>,
     next_hook: u64,
     stoppable: bool,
@@ -1018,7 +1024,7 @@ impl Vcpu {
             mem_step: None,
             mem_resume: None,
             mem_retry: None,
-            pending_exit: None,
+            pending_exits: Default::default(),
             hooks: BTreeMap::new(),
             next_hook: 1,
             stoppable: false,
@@ -1594,15 +1600,22 @@ impl Vcpu {
         if let Some(r) = self.mem_resume.take() {
             if (self.state().rip, self.mode) == (r.pc, r.mode) {
                 self.state_mut().rip = r.next;
-                // (A partly done instruction continues at its own address, watched again.)
-                if r.cont > 0 && r.next != r.pc {
+                if r.next == r.pc {
+                    // A partly done instruction continues at its own address, watched again,
+                    // without firing its hooks again.
+                    temp = Some(Temp { skip_hook: true, skip_block_hook: r.reported, ..Temp::new(r.cont + 1) });
+                } else if r.cont > 0 {
                     temp = Some(Temp { skip_block_hook: r.reported, ..Temp::new(r.cont) });
                 }
             }
-            // The trap of the completed instruction is owed wherever execution continues.
-            if let Some(Exit::SingleStep { pc, .. }) = self.pending_exit.take() {
-                return Exit::SingleStep { pc, next: self.state().rip };
-            }
+        }
+        // Exits the completed watched instruction still owes (a segment load, its single-step
+        // trap), wherever execution continues.
+        if let Some(e) = self.pending_exits.pop_front() {
+            return match e {
+                Exit::SingleStep { pc, .. } => Exit::SingleStep { pc, next: self.state().rip },
+                e => e,
+            };
         }
         loop {
             // A watched instruction between steps: at its address it (still) has to run (a fault

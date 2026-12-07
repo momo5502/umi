@@ -321,7 +321,9 @@ translations.
 - **Timing.** Reports come *after* the instruction completed, unlike Unicorn's pre-write callbacks:
   registers and memory are as after it, `rip == pc`, and the next run continues at `next`. Changing
   `rip` (to anything but `pc`) redirects. An owed single-step trap follows (`Exit::SingleStep { pc, next }`,
-  `next` being where execution continues). The instruction is charged to the budget once.
+  `next` being where execution continues). A `mov`/`pop` into FS or GS reports `Exit::Memory`, then its
+  `Exit::SegmentLoad`, then the trap. The instruction is charged to the budget once, and its exec and
+  block hooks fire once, also when it is reported in parts.
 - **Data.** Reads carry the bytes the instruction consumed (captured before it ran, with what an earlier
   write of the same instruction put there); writes carry the bytes committed. An RMW reports its read, then
   its write. A failed `cmpxchg*` reports the write-back of the unchanged bytes. LOCK and `xchg` stay one
@@ -332,9 +334,13 @@ translations.
   On a hit it takes the engine's memory-watch epoch exclusively (memory API calls hold it shared), quiesces
   the other vCPUs, refuses host memory outside guest mappings (`Exit::Unsupported` before anything ran),
   captures the reads, runs the original instruction alone as a one-instruction step, then captures the
-  writes.
+  writes. XRSTOR/XRSTORS always run this way: their layout comes from the area's header, read under the
+  epoch.
 - **Order and partial completion.** Accesses are reported in architectural order (ENTER: push, frame
-  pointer copies, push). REP string instructions run one iteration per step: each element is reported;
+  pointer copies, push). REP string instructions are watched if any iteration may touch a watched byte
+  (their index wraps at the address size), and refused up front if any of those watched bytes may be host
+  memory, even when REPE/REPNE would stop before them. They run one iteration per step: each element is
+  reported;
   a long REP is reported in parts (`next == pc`); after a fault, the completed elements are reported
   first (`next == pc`) and the next run faults with nothing. Gathers and scatters report the lanes that
   completed (their mask bits cleared) the same way.
@@ -342,13 +348,15 @@ translations.
   broadcasts, compress/expand) report only the enabled elements, gathers and scatters one access per
   enabled lane in lane order.
 - **Conservative exception.** XSAVE/XSAVEOPT/XSAVEC (and XRSTOR*) report the requested-feature component
-  regions in the instruction's layout (standard or compacted) plus the header, the legacy area whole,
-  with their final bytes, whether or not XSAVEOPT's optimizations skipped a component.
+  regions in the instruction's layout (standard or compacted) plus the header, the legacy area whole
+  (standard form with only AVX requested: MXCSR/MXCSR_MASK), with their final bytes, whether or not
+  XSAVEOPT's optimizations skipped a component.
 - **Not supported** (`Exit::Unsupported` while watching): VIA PadLock and Zhaoxin GMI instructions (#UD on
   Intel/AMD), AMD LWP, RDMSRLIST/WRMSRLIST and PBNDKB (CPL 0), AMX tile loads/stores (footprint from the
   tile configuration), and AVX-512 masked instructions with a memory operand other than the masked moves
   above (whether masked-off elements are read depends on the instruction's exception class). The list is
-  checked against iced's whole instruction table (`translate::mem_class_tests`).
+  checked against iced's whole instruction table (`translate::mem_class_tests`); `translate::masked_mem`
+  classifies every opmasked instruction with a memory operand, and the excluded set is pinned.
 
 ## 13. API (Rust)
 

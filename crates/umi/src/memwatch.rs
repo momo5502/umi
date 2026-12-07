@@ -349,6 +349,9 @@ impl Vcpu {
         };
         if rfbm & 3 != 0 {
             region(&mut out, 0, 512);
+        } else if rfbm & 4 != 0 && xcomp.is_none() {
+            // The standard form also saves/loads MXCSR and MXCSR_MASK for AVX state (SDM 13.7/13.8).
+            region(&mut out, 24, 8);
         }
         region(&mut out, 512, 64);
         let mut next = 576u64;
@@ -398,28 +401,12 @@ impl Vcpu {
 
     /// AVX-512 masked moves (fault-suppressing): the elements of enabled lanes.
     fn plan_masked(&self, ins: &Instruction) -> Result<Vec<Planned>, &'static str> {
-        use Mnemonic::*;
-        let m = ins.mnemonic();
-        let moves = matches!(
-            m,
-            Vmovaps | Vmovapd | Vmovups | Vmovupd | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovss | Vmovsd | Vmovsh
-        );
-        let convert = matches!(
-            m,
-            Vpmovqb | Vpmovsqb | Vpmovusqb | Vpmovqw | Vpmovsqw | Vpmovusqw | Vpmovqd | Vpmovsqd | Vpmovusqd | Vpmovdb | Vpmovsdb | Vpmovusdb
-                | Vpmovdw | Vpmovsdw | Vpmovusdw | Vpmovwb | Vpmovswb | Vpmovuswb | Vpmovzxbw | Vpmovzxbd | Vpmovzxbq | Vpmovzxwd | Vpmovzxwq
-                | Vpmovzxdq | Vpmovsxbw | Vpmovsxbd | Vpmovsxbq | Vpmovsxwd | Vpmovsxwq | Vpmovsxdq
-        );
-        let broadcast = matches!(
-            m,
-            Vbroadcastss | Vbroadcastsd | Vbroadcastf32x2 | Vbroadcastf32x4 | Vbroadcastf64x2 | Vbroadcastf32x8 | Vbroadcastf64x4
-                | Vbroadcasti32x2 | Vbroadcasti32x4 | Vbroadcasti64x2 | Vbroadcasti32x8 | Vbroadcasti64x4 | Vpbroadcastb | Vpbroadcastw
-                | Vpbroadcastd | Vpbroadcastq
-        );
-        let contiguous = matches!(m, Vcompressps | Vcompresspd | Vpcompressb | Vpcompressw | Vpcompressd | Vpcompressq | Vexpandps | Vexpandpd | Vpexpandb | Vpexpandw | Vpexpandd | Vpexpandq);
-        if !(moves || convert || broadcast || contiguous) || ins.is_broadcast() {
+        use translate::MaskedMem;
+        let class = translate::masked_mem(ins.code());
+        if matches!(class, MaskedMem::Excluded | MaskedMem::Vsib) || ins.is_broadcast() {
             return Err("memory watch: masked vector instruction with a memory operand (only masked moves are supported)");
         }
+        let (moves, broadcast, contiguous) = (class == MaskedMem::Move, class == MaskedMem::Broadcast, class == MaskedMem::Contiguous);
         let mem_op = (0..ins.op_count()).find(|&i| ins.op_kind(i) == OpKind::Memory).ok_or("memory watch: no memory operand")?;
         let addr = ins.virtual_address(mem_op, 0, |r, _, _| self.watch_reg(r)).ok_or("memory watch: an address it can't compute")?;
         let kind = if mem_op == 0 { MemAccess::Write } else { MemAccess::Read };
@@ -502,33 +489,39 @@ impl Vcpu {
     /// A `MemWatch` site: run `ins` alone if it accesses watched memory (`rip` is its address and
     /// nothing from it on has run).
     pub(super) fn mem_watch(&mut self, ins: Instruction, cont: usize, reported: bool) -> MemNext {
+        use Mnemonic::*;
         let (pc, mode) = (ins.ip(), self.mode);
+        // XRSTOR's layout comes from the area it reads: plan it under the epoch, and always run it
+        // there (memory may change between a decision and an unwatched run).
+        let reads_layout = matches!(ins.mnemonic(), Xrstor | Xrstor64 | Xrstors | Xrstors64);
+        let mut epoch = None;
+        if reads_layout {
+            epoch = Some(self.engine.epoch_acquire());
+            self.engine.quiesce_peers(Arc::as_ptr(&self.shared));
+        }
         let (plan, lanes) = match self.plan(&ins) {
             Ok(p) => p,
             Err(reason) => return MemNext::Exit(Exit::Unsupported { pc, reason }),
         };
-        // A REP instruction is watched if any of its elements may be (the span all iterations
-        // cover; one iteration runs per step).
-        let span = |p: &Planned| -> (u64, usize) {
-            if !rep(&ins) {
-                return (p.addr, p.size);
-            }
-            let n = self.rep_count(&ins).saturating_mul(p.size as u64);
-            let down = self.state().rflags & 0x400 != 0;
-            let lo = if down { p.addr.saturating_sub(n.saturating_sub(p.size as u64)) } else { p.addr };
-            (lo, n.min(usize::MAX as u64) as usize)
-        };
-        if !plan.iter().any(|p| {
-            let (a, n) = span(p);
-            self.watched(p.kind, a, n)
-        }) {
+        // A REP instruction is watched if any element of any iteration may be.
+        let spans: Vec<(MemAccess, u64, u64)> = plan.iter().flat_map(|p| self.spans(&ins, p).into_iter().map(move |(a, n)| (p.kind, a, n))).collect();
+        let hit = spans.iter().any(|&(k, a, n)| self.watched(k, a, n.min(usize::MAX as u64) as usize));
+        if !hit && epoch.is_none() {
             // Nothing watched: run it and the rest of its block.
             self.mem_retry = Some(MemRetry { pc, mode, cont, reported, skip_mem: true });
             return MemNext::Continue(None);
         }
-        // Quiesce everyone else (the epoch also keeps the mappings as they are).
-        let epoch = self.engine.epoch_acquire();
-        self.engine.quiesce_peers(Arc::as_ptr(&self.shared));
+        let epoch = epoch.unwrap_or_else(|| {
+            let e = self.engine.epoch_acquire();
+            self.engine.quiesce_peers(Arc::as_ptr(&self.shared));
+            e
+        });
+        // Every watched byte any iteration may touch must be capturable (guest-mapped): refuse
+        // host memory before the first iteration runs. Conservative for REPE/REPNE, which may stop
+        // before reaching it.
+        if rep(&ins) && spans.iter().any(|&(k, a, n)| self.host_watched(k, a, n)) {
+            return MemNext::Exit(Exit::Unsupported { pc, reason: "memory watch: a watched access to host memory outside guest mappings" });
+        }
         let step = MemStep { pc, mode, ins, cont, reported, plan: Vec::new(), pre: Vec::new(), lanes: None, committed: 0, iterations: 0, _epoch: epoch };
         self.mem_step = Some(step);
         if let Err(e) = self.arm(plan, lanes) {
@@ -538,13 +531,41 @@ impl Vcpu {
         MemNext::Continue(Some(step_temp()))
     }
 
+    /// The linear ranges an access covers over all remaining iterations of a REP instruction
+    /// (its index register wraps at the address size), else the access itself.
+    fn spans(&self, ins: &Instruction, p: &Planned) -> Vec<(u64, u64)> {
+        if !rep(ins) {
+            return vec![(p.addr, p.size as u64)];
+        }
+        let narrow = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemorySegSI | OpKind::MemorySegDI | OpKind::MemoryESDI));
+        let wide = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemorySegRSI | OpKind::MemorySegRDI | OpKind::MemoryESRDI));
+        let space: u128 = if narrow {
+            1 << 16
+        } else if wide {
+            1 << 64
+        } else {
+            1 << 32
+        };
+        rep_spans(p.addr, p.size as u64, self.rep_count(ins), space, self.state().rflags & 0x400 != 0)
+    }
+
+    /// Whether watched bytes of `kind` in `[addr, addr+len)` include host memory outside guest
+    /// mappings.
+    fn host_watched(&self, kind: MemAccess, addr: u64, len: u64) -> bool {
+        let end = addr.saturating_add(len);
+        self.watch[kind as usize].iter().any(|&(s, e)| {
+            let (lo, hi) = (s.max(addr), e.min(end));
+            lo < hi && self.engine.host_only(lo, hi - lo)
+        })
+    }
+
     /// Set up the next step of the watched instruction: check and pre-capture its accesses.
     fn arm(&mut self, plan: Vec<Planned>, lanes: Option<Lanes>) -> Result<(), Exit> {
         let pc = self.mem_step.as_ref().unwrap().pc;
         // Every byte of a watched access is either in guest mappings (always capturable) or not
         // host memory at all (the instruction faults). Host memory outside guest mappings can't
         // be captured: refuse it before anything runs.
-        if plan.iter().any(|p| self.watched(p.kind, p.addr, p.size) && self.engine.host_only(p.addr, p.size as u64)) {
+        if plan.iter().any(|p| self.host_watched(p.kind, p.addr, p.size as u64)) {
             return Err(Exit::Unsupported { pc, reason: "memory watch: a watched access to host memory outside guest mappings" });
         }
         self.stats.mem_steps += 1;
@@ -624,14 +645,16 @@ impl Vcpu {
             step.committed = self.mem_events.len();
             step.iterations += 1;
             let held = step.iterations >= REP_ITERATIONS_PER_HOLD;
+            let (cont, reported) = (step.cont, step.reported);
             let stop = self.shared_stop_pending();
             if tf || stop || self.mem_events.len() >= REP_EVENTS_PER_EXIT || (held && !self.mem_events.is_empty()) {
                 return MemNext::Exit(self.finish(tf, true));
             }
             if held {
-                // Nothing to report yet: leave the epoch and watch the rest anew.
+                // Nothing to report yet: leave the epoch and watch the rest anew (its hooks
+                // already fired).
                 self.mem_step = None;
-                return MemNext::Continue(None);
+                return MemNext::Continue(Some(Temp { skip_hook: true, skip_block_hook: reported, ..Temp::new(cont + 1) }));
             }
             let (plan, lanes) = self.plan(&ins).unwrap_or_default();
             return match self.arm(plan, lanes) {
@@ -648,7 +671,21 @@ impl Vcpu {
             };
         }
         self.commit(None);
+        if self.mem_events.is_empty() {
+            return self.finish_silently(tf);
+        }
         MemNext::Exit(self.finish(tf, false))
+    }
+
+    /// The watched instruction completed without a watched access: no report, continue after it.
+    fn finish_silently(&mut self, tf: bool) -> MemNext {
+        let step = self.mem_step.take().expect("a memory step");
+        let (pc, cont, reported) = (step.pc, step.cont, step.reported);
+        drop(step);
+        if tf {
+            return MemNext::Exit(Exit::SingleStep { pc, next: self.state().rip });
+        }
+        MemNext::Continue((cont > 0).then(|| Temp { skip_block_hook: reported, ..Temp::new(cont) }))
     }
 
     fn shared_stop_pending(&self) -> bool {
@@ -666,7 +703,7 @@ impl Vcpu {
         self.state_mut().rip = pc;
         self.mem_resume = Some(MemResume { pc, mode: self.mode, next, cont, reported });
         if tf {
-            self.pending_exit = Some(Exit::SingleStep { pc, next });
+            self.pending_exits.push_back(Exit::SingleStep { pc, next });
         }
         Exit::Memory { pc, next }
     }
@@ -680,7 +717,26 @@ impl Vcpu {
             // A dispatcher-emulated instruction completed under single-step.
             Exit::SingleStep { pc: p, .. } if p == pc => {
                 self.commit(None);
+                if self.mem_events.is_empty() {
+                    self.mem_step = None;
+                    return exit;
+                }
                 return self.finish(true, false);
+            }
+            // An FS/GS load completed: report the access, then the segment load, then the trap.
+            Exit::SegmentLoad { pc: p, next, .. } if p == pc => {
+                let tf = self.state().rflags & 0x100 != 0;
+                self.commit(None);
+                if self.mem_events.is_empty() {
+                    self.mem_step = None;
+                    return exit;
+                }
+                let memory = self.finish(false, false);
+                self.pending_exits.push_back(exit);
+                if tf {
+                    self.pending_exits.push_back(Exit::SingleStep { pc, next });
+                }
+                return memory;
             }
             Exit::Fault { pc: p, .. } if p == pc => {
                 if let Some((lanes, before)) = lanes {
@@ -705,6 +761,23 @@ impl Vcpu {
             self.mem_retry = Some(MemRetry { pc, mode, cont, reported, skip_mem: false });
         }
         exit
+    }
+}
+
+/// The linear ranges `count` elements of `size` bytes cover from `addr` (descending if `down`),
+/// with the index wrapping at `space`.
+fn rep_spans(addr: u64, size: u64, count: u64, space: u128, down: bool) -> Vec<(u64, u64)> {
+    let size = u128::from(size);
+    let n = u128::from(count) * size;
+    if n >= space {
+        return vec![(0, (space - 1) as u64)];
+    }
+    let start = if down { (u128::from(addr) + space - (n - size) % space) % space } else { u128::from(addr) % space };
+    let end = start + n;
+    if end <= space {
+        vec![(start as u64, n as u64)]
+    } else {
+        vec![(start as u64, (space - start) as u64), (0, (end - space) as u64)]
     }
 }
 
@@ -737,4 +810,21 @@ fn runs(on: &[bool], elem: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         }
         Some((start * elem, (i - start) * elem))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rep_spans;
+
+    #[test]
+    fn rep_spans_wrap_at_the_address_size() {
+        // Ascending through the top of a 16-bit index.
+        assert_eq!(rep_spans(0xFFF0, 1, 0x20, 1 << 16, false), vec![(0xFFF0, 0x10), (0, 0x10)]);
+        // Descending from the bottom of a 32-bit index.
+        assert_eq!(rep_spans(0x8, 4, 4, 1 << 32, true), vec![(0xFFFF_FFFC, 4), (0, 0xC)]);
+        assert_eq!(rep_spans(0x100, 8, 4, 1 << 32, true), vec![(0xE8, 0x20)]);
+        // Counts covering the whole index space.
+        assert_eq!(rep_spans(5, 2, 0x1_0000, 1 << 16, false), vec![(0, 0xFFFF)]);
+        assert_eq!(rep_spans(u64::MAX - 1, 1, 4, 1 << 64, false), vec![(u64::MAX - 1, 2), (0, 2)]);
+    }
 }

@@ -5,7 +5,7 @@
 use iced_x86::code_asm::*;
 use iced_x86::BlockEncoderOptions;
 use std::sync::Arc;
-use umi::{reg, Engine, Exit, Fault, MemAccess, Mode, Prot, Vcpu};
+use umi::{reg, Engine, Exit, Fault, MemAccess, Mode, Prot, Seg, Vcpu};
 
 const R: MemAccess = MemAccess::Read;
 const W: MemAccess = MemAccess::Write;
@@ -541,4 +541,151 @@ fn x86_bound_iretd_and_descriptor_table_stores() {
         Exit::Fault { pc, .. } => assert_eq!(pc, sgdt),
         e => panic!("{e:?}"),
     }
+}
+
+#[test]
+fn fs_gs_loads_report_memory_then_the_segment_load_then_the_trap() {
+    let mut g = guest(0x1334_0000, Mode::X64, |a, data| {
+        let movfs = label(a);
+        a.mov(fs, word_ptr(data + 0x10)).unwrap();
+        let popgs = label(a);
+        a.pop(gs).unwrap();
+        let end = label(a);
+        a.syscall().unwrap();
+        vec![movfs, popgs, end]
+    });
+    let [movfs, popgs, end] = g.at[..] else { unreachable!() };
+    let d = g.data;
+    g.engine.write(d + 0x10, &0x53u16.to_le_bytes()).unwrap();
+    g.engine.write(g.stack, &0x2Bu64.to_le_bytes()).unwrap();
+    watch_all(&mut g.cpu, &[(d, d + 0x20), (g.stack, g.stack + 8)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: movfs, next: popgs });
+    assert_eq!(events(&g.cpu), vec![(R, d + 0x10, 2, 0x53u16.to_le_bytes().to_vec())]);
+    assert_eq!(g.cpu.state().sel[4], 0x53, "the load completed");
+    assert_eq!(g.cpu.run(), Exit::SegmentLoad { seg: Seg::Fs, selector: 0x53, pc: movfs, next: popgs });
+    // pop gs under single-step: Memory, SegmentLoad, SingleStep.
+    g.cpu.state_mut().rflags |= 0x100;
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: popgs, next: end });
+    assert_eq!(g.cpu.memory_events().next().map(|e| (e.kind, e.addr)), Some((R, g.stack)));
+    assert_eq!(g.cpu.state().gpr[reg::RSP], g.stack + 8);
+    assert_eq!(g.cpu.run(), Exit::SegmentLoad { seg: Seg::Gs, selector: 0x2B, pc: popgs, next: end });
+    assert_eq!(g.cpu.run(), Exit::SingleStep { pc: popgs, next: end });
+    assert_eq!(g.cpu.state().rip, end);
+}
+
+#[test]
+fn a16_rep_counts_with_cx_and_keeps_the_high_half_of_ecx() {
+    // 67 F3 A4: rep movsb with 16-bit addressing. CX = 0 (ECX's high half set): no iteration.
+    let mut g = guest(0x1338_0000, Mode::X86, |a, _| {
+        let movs = label(a);
+        a.db(&[0x67, 0xF3, 0xA4]).unwrap();
+        let end = label(a);
+        a.int3().unwrap();
+        vec![movs, end]
+    });
+    let [movs, end] = g.at[..] else { unreachable!() };
+    g.cpu.state_mut().gpr[reg::RCX] = 0x1234_0000;
+    watch_all(&mut g.cpu, &[(0x1_0000, 0x2_0000)]);
+    assert!(matches!(g.cpu.run(), Exit::Interrupt { pc, .. } if pc == end));
+    assert_eq!(g.cpu.state().gpr[reg::RCX], 0x1234_0000);
+    // Single-stepped (one iteration per step, which tests CX itself).
+    g.cpu.state_mut().rip = movs;
+    g.cpu.state_mut().rflags |= 0x100;
+    assert_eq!(g.cpu.run(), Exit::SingleStep { pc: movs, next: end });
+    assert_eq!(g.cpu.state().gpr[reg::RCX], 0x1234_0000);
+}
+
+#[test]
+fn a_rep_reaching_watched_host_memory_is_refused_before_its_first_iteration() {
+    // Host memory right above a guest page: map both, then unmap the upper one (external memory
+    // stays the embedder's).
+    let mut host = vec![0u8; 0x4000];
+    let p = (host.as_mut_ptr() as u64 + 0xFFF) & !0xFFF;
+    let mut g = guest(0x133C_0000, Mode::X64, |a, _| {
+        let stos = label(a);
+        a.rep().stosb().unwrap();
+        a.syscall().unwrap();
+        vec![stos]
+    });
+    let [stos] = g.at[..] else { unreachable!() };
+    g.engine.map_external(p, 0x2000, Prot::RW).unwrap();
+    g.engine.unmap_range(p + 0x1000, 0x1000).unwrap();
+    let st = g.cpu.state_mut();
+    (st.gpr[reg::RDI], st.gpr[reg::RCX], st.gpr[reg::RAX]) = (p + 0x1000 - 2, 4, 0xAA);
+    g.cpu.set_memory_watch(W, &[(p + 0x1000, p + 0x1004)]);
+    assert!(matches!(g.cpu.run(), Exit::Unsupported { pc, .. } if pc == stos));
+    let st = g.cpu.state();
+    assert_eq!((st.rip, st.gpr[reg::RDI], st.gpr[reg::RCX]), (stos, p + 0x1000 - 2, 4), "nothing ran");
+    let off = (p - host.as_ptr() as u64) as usize;
+    assert_eq!(&host[off + 0xFFE..off + 0x1004], &[0u8; 6]);
+    g.engine.unmap_range(p, 0x1000).unwrap();
+}
+
+#[test]
+fn xrstor_runs_under_the_epoch_and_avx_only_requests_include_mxcsr() {
+    let mut g = guest(0x1340_0000, Mode::X64, |a, data| {
+        let xs = label(a);
+        a.xsave64(ptr(data + 0x1000)).unwrap();
+        let xr = label(a);
+        a.xrstor64(ptr(data + 0x1000)).unwrap();
+        let end = label(a);
+        a.syscall().unwrap();
+        vec![xs, xr, end]
+    });
+    let [xs, xr, end] = g.at[..] else { unreachable!() };
+    let area = g.data + 0x1000;
+    // Watching elsewhere: XRSTOR still runs alone (its layout is read under the epoch), silently.
+    let st = g.cpu.state_mut();
+    (st.gpr[reg::RAX], st.gpr[reg::RDX]) = (u64::from(u32::MAX), u64::from(u32::MAX));
+    g.cpu.set_memory_watch(R, &[(g.data + 0x9000, g.data + 0x9008)]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.stats.mem_steps, 1);
+    // AVX only (RFBM = 4), standard form: MXCSR/MXCSR_MASK, the header, the AVX component.
+    let avx = u64::from(core::arch::x86_64::__cpuid_count(0xD, 2).ebx);
+    let st = g.cpu.state_mut();
+    (st.rip, st.gpr[reg::RAX], st.gpr[reg::RDX]) = (xs, 4, 0);
+    watch_all(&mut g.cpu, &[(area, area + 0x1000)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: xs, next: xr });
+    assert_eq!(shape(&g.cpu), vec![(W, area + 24, 8), (W, area + 512, 64), (W, area + avx, 256)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: xr, next: end });
+    assert_eq!(shape(&g.cpu), vec![(R, area + 24, 8), (R, area + 512, 64), (R, area + avx, 256)]);
+}
+
+#[test]
+fn reporting_a_rep_in_parts_does_not_refire_its_hooks() {
+    let mut g = guest(0x1344_0000, Mode::X64, |a, _| {
+        let stos = label(a);
+        a.rep().stosb().unwrap();
+        let end = label(a);
+        a.syscall().unwrap();
+        vec![stos, end]
+    });
+    let [stos, end] = g.at[..] else { unreachable!() };
+    let st = g.cpu.state_mut();
+    (st.gpr[reg::RDI], st.gpr[reg::RCX]) = (g.data, 9000);
+    g.cpu.set_memory_watch(W, &[(g.data, g.data + 9000)]);
+    g.cpu.set_global_exec_hook(true);
+    g.cpu.set_block_hook(true);
+    let mut seen = Vec::new();
+    loop {
+        match g.cpu.run() {
+            Exit::Syscall { .. } => break,
+            Exit::Memory { pc, next } => seen.push(("memory", pc, next)),
+            Exit::Hook { pc } => seen.push(("hook", pc, 0)),
+            Exit::Block { pc, .. } => seen.push(("block", pc, 0)),
+            e => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("hook", stos, 0),
+            ("block", stos, 0),
+            ("memory", stos, stos),
+            ("memory", stos, stos),
+            ("memory", stos, end),
+            ("hook", end, 0),
+            ("block", end, 0),
+        ]
+    );
 }
