@@ -770,7 +770,9 @@ fn rep_spans(addr: u64, size: u64, count: u64, space: u128, down: bool) -> Vec<(
     let size = u128::from(size);
     let n = u128::from(count) * size;
     if n >= space {
-        return vec![(0, (space - 1) as u64)];
+        // The whole index space (2^64 bytes don't fit one length).
+        let half = (space / 2) as u64;
+        return vec![(0, half), (half, half)];
     }
     let start = if down { (u128::from(addr) + space - (n - size) % space) % space } else { u128::from(addr) % space };
     let end = start + n;
@@ -823,8 +825,12 @@ mod tests {
         // Descending from the bottom of a 32-bit index.
         assert_eq!(rep_spans(0x8, 4, 4, 1 << 32, true), vec![(0xFFFF_FFFC, 4), (0, 0xC)]);
         assert_eq!(rep_spans(0x100, 8, 4, 1 << 32, true), vec![(0xE8, 0x20)]);
-        // Counts covering the whole index space.
-        assert_eq!(rep_spans(5, 2, 0x1_0000, 1 << 16, false), vec![(0, 0xFFFF)]);
+        // Counts covering the whole index space, its last byte included.
+        let covers = |spans: Vec<(u64, u64)>, byte: u64| spans.iter().any(|&(a, n)| byte >= a && byte - a < n);
+        assert_eq!(rep_spans(5, 2, 0x1_0000, 1 << 16, false), vec![(0, 0x8000), (0x8000, 0x8000)]);
+        assert!(covers(rep_spans(5, 2, 0x1_0000, 1 << 16, false), 0xFFFF));
+        assert!(covers(rep_spans(7, 4, 1 << 30, 1 << 32, true), 0xFFFF_FFFF));
+        assert!(covers(rep_spans(0, 8, 1 << 61, 1 << 64, false), u64::MAX));
         assert_eq!(rep_spans(u64::MAX - 1, 1, 4, 1 << 64, false), vec![(u64::MAX - 1, 2), (0, 2)]);
     }
 }
