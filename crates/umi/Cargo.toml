@@ -15,5 +15,5 @@ windows-sys.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "block_encoder"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "block_encoder", "op_code_info"] }
 windows-sys.workspace = true

@@ -241,7 +241,7 @@ fn code_changed_on_a_writable_page_while_the_hook_ran_is_not_resumed_stale() {
     // What another vCPU's store would do: change the imm32 of `mov eax, 1` without any
     // invalidation (the page is guest-writable code, which checks its own source).
     // SAFETY: the page is mapped RWX at its guest address.
-    unsafe { core::ptr::write_volatile((base + 1) as *mut u32, 5) };
+    unsafe { core::ptr::write_unaligned((base + 1) as *mut u32, 5) };
     assert!(matches!(cpu.run(), Exit::Syscall { .. }));
     assert_eq!(cpu.state().gpr[reg::RAX], 5);
 }
