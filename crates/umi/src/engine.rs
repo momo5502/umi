@@ -1429,8 +1429,7 @@ impl Vcpu {
         if b.snapshot.is_empty() {
             return true;
         }
-        let mut now = vec![0; b.snapshot.len()];
-        self.engine.read(b.guest_pc, &mut now).is_ok() && now == b.snapshot
+        self.engine.source_matches(b.guest_pc, &b.snapshot)
     }
 
     fn block_id_at_host(&self, host_pc: u64) -> Option<usize> {
