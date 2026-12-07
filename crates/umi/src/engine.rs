@@ -590,8 +590,11 @@ pub struct Vcpu {
     policy: Policy,
     /// Total instruction budget beyond the current chunk (`None` = unlimited).
     budget: Option<u64>,
-    /// After an `Exit::Hook`, the next run starts with this instruction without its hook.
-    hook_skip: Option<(u64, Mode)>,
+    /// After an `Exit::Hook`, the next run starts with this instruction without its hook (and
+    /// without its block hook, if that block was already reported).
+    hook_skip: Option<(u64, Mode, bool)>,
+    /// After an `Exit::Block`, the next run continues into that block's body.
+    block_resume: Option<BlockResume>,
     hooks: BTreeMap<u64, (u64, u64)>,
     next_hook: u64,
     stoppable: bool,
@@ -604,6 +607,28 @@ pub struct Vcpu {
 #[derive(Clone, Copy)]
 struct Temp {
     skip_hook: bool,
+    skip_block_hook: bool,
+    max_insns: usize,
+}
+
+/// A block whose basic-block hook fired: it already passed its entry checks and was charged.
+#[derive(Clone, Copy)]
+struct BlockResume {
+    pc: u64,
+    mode: Mode,
+    /// Host address of the block's code after the hook exit.
+    body: u64,
+    block: usize,
+    /// Budget charged for the block (0 for an uncounted block).
+    charged: usize,
+    /// The budget was replaced while the hook ran: the block must pass its budget check again.
+    rebudget: bool,
+    /// The block came after an execution hook exit at its first instruction (which must not fire
+    /// again if the block is translated anew).
+    after_hook: bool,
+    /// `Stats::cache_flushes` when the hook fired: `block` is only valid while it is unchanged.
+    flushes: u64,
+    /// The instruction limit the block was translated with.
     max_insns: usize,
 }
 
@@ -708,6 +733,8 @@ pub struct Stats {
     pub link_exits: u64,
     /// Exits at a site (syscalls, traps, hooks, emulated instructions, check failures, ...).
     pub site_exits: u64,
+    /// Basic-block hook exits (also counted in `site_exits`).
+    pub block_hook_exits: u64,
     /// Exits for a host fault in translated code.
     pub fault_exits: u64,
     /// Times another vCPU's invalidation selected this one for unlinking (all links restored, IBL
@@ -807,6 +834,7 @@ impl Vcpu {
             policy: Policy::default(),
             budget: None,
             hook_skip: None,
+            block_resume: None,
             hooks: BTreeMap::new(),
             next_hook: 1,
             stoppable: false,
@@ -936,6 +964,11 @@ impl Vcpu {
     /// without per-block checks). Exhaustion returns `Exit::BudgetExhausted`.
     pub fn set_budget(&mut self, n: Option<u64>) {
         self.budget = n;
+        // A new budget replaces the old charges: a block whose hook fired is charged anew.
+        if let Some(r) = &mut self.block_resume {
+            r.charged = 0;
+            r.rebudget = true;
+        }
         self.ctx_mut().remaining = 0;
         self.set_policy(|_| {});
     }
@@ -978,6 +1011,14 @@ impl Vcpu {
     /// Exit with `Exit::Hook` before every instruction (slow).
     pub fn set_global_exec_hook(&mut self, on: bool) {
         self.set_policy(|p| p.global_hook = on);
+    }
+
+    /// Exit with `Exit::Block` when a guest block reaches its entry, after its stop, budget and
+    /// source checks (and after an execution hook at its first instruction): a block those checks
+    /// stop or cut short is reported once it gets past them. The embedder may still redirect `rip`
+    /// or stop before the block's body runs.
+    pub fn set_block_hook(&mut self, on: bool) {
+        self.set_policy(|p| p.block_hook = on);
     }
 
     /// Make `insn` exit with `Exit::Trap` instead of executing natively.
@@ -1104,6 +1145,7 @@ impl Vcpu {
                 first_site: self.sites.len(),
                 policy: &self.policy,
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
+                skip_block_hook: temp.is_some_and(|t| t.skip_block_hook),
                 max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
                 selectors: {
                     let mut s = self.translated_selectors;
@@ -1140,6 +1182,9 @@ impl Vcpu {
                 }
                 if let SiteKind::Budget { n: bn, .. } = &mut s.kind {
                     *bn = n;
+                }
+                if let SiteKind::BlockHook { body, .. } = &mut s.kind {
+                    *body += host;
                 }
                 self.sites.push(s);
             }
@@ -1183,6 +1228,17 @@ impl Vcpu {
             }
             return Ok(host + u64::from(out.entry_offset));
         }
+    }
+
+    /// A checked block's source still matches its snapshot: its entry check ran before its block
+    /// hook, and the guest may have changed the code while the hook ran.
+    fn source_unchanged(&self, id: usize) -> bool {
+        let b = &self.blocks[id];
+        if b.snapshot.is_empty() {
+            return true;
+        }
+        let mut now = vec![0; b.snapshot.len()];
+        self.engine.read(b.guest_pc, &mut now).is_ok() && now == b.snapshot
     }
 
     fn block_id_at_host(&self, host_pc: u64) -> Option<usize> {
@@ -1350,8 +1406,11 @@ impl Vcpu {
                 return Exit::Stopped;
             }
             // An exhausted budget wins over anything the next instruction would do (hook exits
-            // included, which aren't charged themselves).
-            if self.budget == Some(0) && self.chunk() <= 0 {
+            // included, which aren't charged themselves). A block whose hook fired was already
+            // charged.
+            let (rip, cur_mode) = (self.state().rip, self.mode);
+            let resuming = self.block_resume.is_some_and(|r| !r.rebudget && (r.pc, r.mode) == (rip, cur_mode));
+            if !resuming && self.budget == Some(0) && self.chunk() <= 0 {
                 return Exit::BudgetExhausted;
             }
             // Selector reads are translation-time constants: retranslate when they change. CS
@@ -1371,19 +1430,37 @@ impl Vcpu {
             }
             let pc = self.state().rip;
             let mode = self.mode;
-            if let Some(skip) = self.hook_skip.take() {
-                if skip == (pc, mode) {
+            if let Some((skip_pc, skip_mode, reported)) = self.hook_skip.take() {
+                if (skip_pc, skip_mode) == (pc, mode) {
                     temp = Some(Temp {
                         skip_hook: true,
+                        skip_block_hook: reported,
                         max_insns: temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
                     });
                 }
             }
+            // After a block hook: continue into the block, unless the hook moved `rip`, replaced the
+            // budget, or the block is gone (then its charge is given back; the same block runs
+            // without its hook again, through its budget check).
+            let retry_resume = self.block_resume;
+            let mut resume_at = None;
+            if let Some(r) = self.block_resume.take() {
+                let here = (r.pc, r.mode) == (pc, mode);
+                if here && !r.rebudget && r.flushes == self.stats.cache_flushes && !self.blocks[r.block].dead && self.source_unchanged(r.block) {
+                    resume_at = Some(r.body);
+                } else {
+                    self.refund(r.charged);
+                    if here {
+                        temp = Some(Temp { skip_hook: r.after_hook, skip_block_hook: true, max_insns: r.max_insns });
+                    }
+                }
+            }
             // If the cache-entry handshake bails, the same temporary translation is wanted again.
             let retry_temp = temp;
-            let host = match temp.take() {
-                Some(t) => self.translate_block(pc, mode, Some(t)),
-                None => self.lookup_or_translate(pc, mode),
+            let host = match (resume_at, temp.take()) {
+                (Some(body), _) => Ok(body),
+                (None, Some(t)) => self.translate_block(pc, mode, Some(t)),
+                (None, None) => self.lookup_or_translate(pc, mode),
             };
             let host = match host {
                 Ok(h) => h,
@@ -1408,6 +1485,9 @@ impl Vcpu {
                 self.shared.in_cache.store(false, Ordering::SeqCst);
                 self.shared.exits.fetch_add(1, Ordering::SeqCst);
                 temp = retry_temp;
+                if resume_at.is_some() {
+                    self.block_resume = retry_resume;
+                }
                 continue;
             }
             self.state_mut().rflags &= !TF;
@@ -1459,7 +1539,10 @@ impl Vcpu {
                             match exit {
                                 // The instruction did not execute.
                                 Exit::Unsupported { .. } => self.refund(1),
-                                Exit::Hook { pc } => self.hook_skip = Some((pc, self.mode)),
+                                Exit::Hook { pc } => {
+                                    let reported = retry_temp.is_some_and(|t| t.skip_block_hook);
+                                    self.hook_skip = Some((pc, self.mode, reported));
+                                }
                                 _ => {}
                             }
                             return self.deliver(exit);
@@ -1506,6 +1589,23 @@ impl Vcpu {
                                 return step(self);
                             }
                         }
+                        SiteKind::BlockHook { pc, size, insns, body } => {
+                            self.state_mut().rip = pc;
+                            self.stats.block_hook_exits += 1;
+                            let block = self.block_id_at_host(body).expect("block hook outside its block");
+                            self.block_resume = Some(BlockResume {
+                                pc,
+                                mode: self.sites[site].mode,
+                                body,
+                                block,
+                                charged: if self.blocks[block].counted { insns as usize } else { 0 },
+                                rebudget: false,
+                                after_hook: retry_temp.is_some_and(|t| t.skip_hook),
+                                flushes: self.stats.cache_flushes,
+                                max_insns: retry_temp.map_or(translate::MAX_BLOCK_INSNS, |t| t.max_insns),
+                            });
+                            return Exit::Block { pc, size, insns };
+                        }
                         SiteKind::Stop { pc } => {
                             self.state_mut().rip = pc;
                             self.stop_flag().store(0, Ordering::Release);
@@ -1528,7 +1628,12 @@ impl Vcpu {
                             self.set_chunk(0);
                             self.refill();
                             if (left as usize) < need {
-                                temp = Some(Temp { skip_hook: false, max_insns: left as usize });
+                                // Hooks that already fired for this block don't fire again.
+                                temp = Some(Temp {
+                                    skip_hook: retry_temp.is_some_and(|t| t.skip_hook),
+                                    skip_block_hook: retry_temp.is_some_and(|t| t.skip_block_hook),
+                                    max_insns: left as usize,
+                                });
                             }
                         }
                         SiteKind::CheckFail { pc, lo, hi, entry, tail } => {

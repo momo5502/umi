@@ -61,6 +61,10 @@ pub enum SiteKind {
     CheckFail { pc: u64, lo: u64, hi: u64, entry: bool, tail: usize },
     /// Block-entry stop poll saw a stop request. Nothing of the block has executed.
     Stop { pc: u64 },
+    /// Basic-block hook at the block's entry, after its checks and budget charge: report
+    /// `Exit::Block`; the block continues at `body` (a host address; an offset into the block's
+    /// code until it is placed).
+    BlockHook { pc: u64, size: u32, insns: u32, body: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +126,8 @@ pub struct Env<'a> {
     pub policy: &'a Policy,
     /// Translate the block at this PC without its execution hook (the hook already fired).
     pub skip_hook_at: Option<u64>,
+    /// Translate the block without its basic-block hook (the hook already fired).
+    pub skip_block_hook: bool,
     /// Instruction limit for this block (MAX_BLOCK_INSNS, or less for a budget tail).
     pub max_insns: usize,
     /// Checked code: the block's source page is writable without protection, so the block checks its
@@ -142,6 +148,8 @@ pub struct Policy {
     pub global_hook: bool,
     /// Exit before instructions in these [start, end) ranges.
     pub hooks: Vec<(u64, u64)>,
+    /// Exit with `Exit::Block` at the entry of every block.
+    pub block_hook: bool,
     /// Instructions that exit instead of executing natively.
     pub traps: Vec<TrapInsn>,
     /// The guest's TF is set: one-instruction blocks, no direct links or IBL hits, so every
@@ -204,6 +212,8 @@ struct Em<'a> {
     checks: Vec<(CodeLabel, CodeLabel, u64, u64, bool)>,
     /// The block contains an instruction `Policy::traps` can select (so trap changes affect it).
     trappable: bool,
+    /// Where the block continues after its basic-block hook exit.
+    block_body: Option<CodeLabel>,
 }
 
 impl<'a> Em<'a> {
@@ -222,6 +232,7 @@ impl<'a> Em<'a> {
             source: Vec::new(),
             checks: Vec::new(),
             trappable: false,
+            block_body: None,
         }
     }
 
@@ -305,6 +316,17 @@ impl<'a> Em<'a> {
 
     fn exit_site(&mut self, pc: u64, exit: Exit, resume: u64) {
         self.site(pc, SiteKind::Exit { exit, resume });
+    }
+
+    /// The basic-block hook exit; the block's body follows it (size and count filled in by `finish`).
+    fn block_hook(&mut self, pc: u64) {
+        self.site(pc, SiteKind::BlockHook { pc, size: 0, insns: 0, body: 0 });
+        let mut body = self.a.create_label();
+        self.op(pc, 0, |a| {
+            a.set_label(&mut body).unwrap();
+            a.zero_bytes().unwrap();
+        });
+        self.block_body = Some(body);
     }
 
     fn constant(&mut self, value: u64) -> CodeLabel {
@@ -1024,6 +1046,10 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     if policy.counted {
         em.entry_check(pc);
     }
+    // After the entry checks: a block that doesn't run (stop, budget, changed source) isn't reported.
+    if policy.block_hook && !env.skip_block_hook {
+        em.block_hook(pc);
+    }
     let mut ip = pc;
     let mut count = 0;
     let mut guest_pcs = Vec::new();
@@ -1396,7 +1422,13 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
         sites.push((*id, Site { kind: *kind, patch: (off + len - 4) as u64, mode, orig: None }));
     }
     for (kind, id) in &em.exits {
-        sites.push((*id, Site { kind: *kind, patch: 0, mode, orig: None }));
+        let mut kind = *kind;
+        if let SiteKind::BlockHook { size, insns, body, .. } = &mut kind {
+            *size = em.source_end.saturating_sub(block_pc) as u32;
+            *insns = guest_pcs.len() as u32;
+            *body = res.label_ip(&em.block_body.expect("block hook body")).unwrap() - host_ip;
+        }
+        sites.push((*id, Site { kind, patch: 0, mode, orig: None }));
     }
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));

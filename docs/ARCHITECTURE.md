@@ -19,8 +19,8 @@ translate across ISAs.
 - CPU engine: x86-64, x86-32, and mixed (WoW64-style 32↔64 far transitions) in one engine.
 - Guest memory mapping at identity addresses, protection, and invalidation.
 - An exit-based run loop: syscall, interrupt, fault, trapped instruction, hook, budget, stop.
-- Selective instrumentation: address/range hooks, a global per-instruction hook (slow mode), and later
-  basic-block and memory-access hooks plus an instrumentation API.
+- Selective instrumentation: address/range hooks, a global per-instruction hook (slow mode), basic-block
+  hooks, and later memory-access hooks plus an instrumentation API.
 - A pure Rust library. C/C++ bindings belong to the embedder (sogen's umi backend).
 
 **Out of scope (embedder responsibilities)**
@@ -305,7 +305,8 @@ of vCPUs.
 | async stop | stop poll at block entry | `set_stoppable(true)` + `StopHandle::stop()` → `Exit::Stopped` |
 | trapped instructions | an exit instead of cpuid/rdtsc/rdtscp/xgetbv | `set_trap(insn, true)` → `Exit::Trap` |
 | single-step (virtual TF) | one-instruction blocks, no links or IBL hits; REP one iteration per step | guest TF or embedder-set TF → `Exit::SingleStep` |
-| memory read/write hooks, basic-block hooks | not implemented yet | |
+| basic-block hooks | an exit at every block entry that passes its stop/budget/source checks | `set_block_hook(true)` → `Exit::Block { pc, size, insns }`; the next run continues into the block without re-firing, unless the embedder moved `rip` |
+| memory read/write hooks | not implemented yet | |
 
 Policy changes flush the cache. Hooks can be removed at their exit.
 
@@ -325,6 +326,7 @@ loop {
         Exit::Interrupt { vector, pc, next } => {}
         Exit::Fault { pc, fault } => { /* rip == pc: fix and retry, or deliver */ }
         Exit::Hook { pc } | Exit::Trap { .. } | Exit::SingleStep { .. } => {}
+        Exit::Block { pc, size, insns } => { /* rip == pc: the next run continues into the block */ }
         Exit::SegmentLoad { seg, selector, .. } => { /* set fs_base/gs_base */ }
         Exit::Unsupported { pc, reason } => break,
         Exit::BudgetExhausted | Exit::Stopped => break,
@@ -361,7 +363,7 @@ bench/qbdi/      QBDI baseline
   exact budget and SMC, plus the runner test suite.
 - **P2.** Traces, a return predictor, multi-vCPU, memory and basic-block hooks, and an instrumentation API.
   Done: IBL target check in a per-block prologue, virtual TF, x87 FIP fixup, multi-vCPU coherence,
-  per-page invalidation. See PLAN.md for the current list.
+  per-page invalidation, basic-block hooks. Memory-access hooks are still open. See PLAN.md for the current list.
 - **P3.** The Linux host, then FreeBSD/PS5.
 
 ## 16. Prior art

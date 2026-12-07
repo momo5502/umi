@@ -156,6 +156,10 @@ pub enum Exit {
     /// (which is the branch target for a taken branch). TF stays set in `CpuState::rflags`; the
     /// embedder clears it to stop stepping.
     SingleStep { pc: u64, next: u64 },
+    /// A basic-block hook (see `Vcpu::set_block_hook`) fired before the guest block at `pc`
+    /// (`rip == pc`): the block spans `size` bytes and `insns` instructions. The next `run` executes
+    /// that block without firing the hook again, unless `rip` was changed.
+    Block { pc: u64, size: u32, insns: u32 },
 }
 
 /// Instructions that can be trapped instead of executing natively.
@@ -178,7 +182,8 @@ impl Exit {
             | Exit::Hook { pc }
             | Exit::Trap { pc, .. }
             | Exit::SegmentLoad { pc, .. }
-            | Exit::SingleStep { pc, .. } => Some(pc),
+            | Exit::SingleStep { pc, .. }
+            | Exit::Block { pc, .. } => Some(pc),
             Exit::BudgetExhausted | Exit::Stopped => None,
         }
     }

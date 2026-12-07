@@ -6,7 +6,7 @@ The design combines a DynamoRIO-style execution model with an embeddable Rust CP
 
 ## Status
 
-The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, instruction traps, virtual TF single-stepping, x87 saved-instruction-pointer fixups, exact budgets, async stop and self-modifying code are implemented. Windows and Linux x64 hosts are supported.
+The x86/x64 translator and Rust execution API implement native instruction copying, direct linking, indirect control flow, guest return addresses, syscall/interrupt exits and precise fault retry. x86 guests run natively in compatibility mode, and emulated far transfers support mixed x86/x64 execution. Explicit FS/GS memory operands use guest segment bases. Execution hooks, basic-block hooks, instruction traps, virtual TF single-stepping, x87 saved-instruction-pointer fixups, exact budgets, async stop and self-modifying code are implemented. Windows and Linux x64 hosts are supported.
 
 Descriptor-table queries, segment-base instructions, segment-prefixed string instructions, and FS/GS operands with address-size overrides or RIP-relative addressing remain unsupported. RIP-relative operands rely on reachable code-cache placement; unsupported forms return `Exit::Unsupported`. The spike runner is not a general executable loader.
 
