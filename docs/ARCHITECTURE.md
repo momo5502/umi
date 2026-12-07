@@ -328,9 +328,13 @@ translations.
   write of the same instruction put there); writes carry the bytes committed. An RMW reports its read, then
   its write. A failed `cmpxchg*` reports the write-back of the unchanged bytes. LOCK and `xchg` stay one
   native atomic operation.
-- **Mechanism.** The translator checks single explicit operands against a per-vCPU watched-page table
-  (direct-mapped; collisions and huge ranges only cause false positives) and sends every other accessing
-  instruction to the dispatcher, which plans the exact accesses from the CPU state (iced instruction info).
+- **Mechanism.** Before an instruction whose accesses all have addresses LEA forms from the registers
+  before it (explicit operands, stack pushes and pops, calls and returns, single string elements, masked
+  operands whole; up to four), the translator checks their first and last pages against a per-vCPU
+  watched-page table (direct-mapped; collisions and huge ranges only cause false positives). REP strings,
+  ENTER, gathers and scatters, sizes iced can't give and dispatcher-emulated instructions exit to the
+  dispatcher, which plans the exact accesses from the CPU state (iced instruction info). An instruction it
+  finds touching nothing watched continues in a translation kept for that site until the next flush.
   On a hit it takes the engine's memory-watch epoch exclusively (memory API calls hold it shared), quiesces
   the other vCPUs, refuses host memory outside guest mappings (`Exit::Unsupported` before anything ran),
   captures the reads, runs the original instruction alone as a one-instruction step, then captures the
@@ -351,10 +355,12 @@ translations.
   regions in the instruction's layout (standard or compacted) plus the header, the legacy area whole
   (standard form with only AVX requested: MXCSR/MXCSR_MASK), with their final bytes, whether or not
   XSAVEOPT's optimizations skipped a component.
-- **Not supported** (`Exit::Unsupported` while watching): VIA PadLock and Zhaoxin GMI instructions (#UD on
-  Intel/AMD), AMD LWP, RDMSRLIST/WRMSRLIST and PBNDKB (CPL 0), AMX tile loads/stores (footprint from the
-  tile configuration), and AVX-512 masked instructions with a memory operand other than the masked moves
-  above (whether masked-off elements are read depends on the instruction's exception class). The list is
+- **Not supported:** VIA PadLock and Zhaoxin GMI instructions (#UD on Intel/AMD), AMD LWP,
+  RDMSRLIST/WRMSRLIST and PBNDKB (CPL 0), AMX tile loads/stores (footprint from the tile configuration), and
+  AVX-512 masked instructions with a memory operand other than the masked moves above (whether masked-off
+  elements are read depends on the instruction's exception class). They run unwatched where iced's
+  footprint for them (a masked operand whole, an embedded broadcast's element) overlaps no watched range,
+  and return `Exit::Unsupported` before running where it may, or where iced gives no size. The list is
   checked against iced's whole instruction table (`translate::mem_class_tests`); `translate::masked_mem`
   classifies every opmasked instruction with a memory operand, and the excluded set is pinned.
 

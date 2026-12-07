@@ -763,6 +763,10 @@ pub struct Vcpu {
     /// Run the instruction at this PC (and the rest of its block) again: `skip_mem` without its
     /// watch check (it was checked and touches nothing watched).
     mem_retry: Option<MemRetry>,
+    /// The translations that continue a logical block at an instruction the dispatcher found
+    /// touching nothing watched (its watch check skipped), by (pc, mode, block reported, instructions
+    /// left): later executions that find the same reuse them. Until a flush.
+    unwatched: HashMap<(u64, Mode, bool, usize), usize>,
     /// An exit owed after an `Exit::Memory` (the single-step trap of the same instruction).
     pending_exits: std::collections::VecDeque<Exit>,
     hooks: BTreeMap<u64, (u64, u64)>,
@@ -918,6 +922,9 @@ pub struct Stats {
     pub mem_watch_exits: u64,
     pub mem_steps: u64,
     pub mem_events: u64,
+    /// Unwatched continuations translated (see `Vcpu::unwatched`), and reused.
+    pub unwatched_translated: u64,
+    pub unwatched_reused: u64,
     /// Exits for a host fault in translated code.
     pub fault_exits: u64,
     /// Times another vCPU's invalidation selected this one for unlinking (all links restored, IBL
@@ -1024,6 +1031,7 @@ impl Vcpu {
             mem_step: None,
             mem_resume: None,
             mem_retry: None,
+            unwatched: HashMap::new(),
             pending_exits: Default::default(),
             hooks: BTreeMap::new(),
             next_hook: 1,
@@ -1255,6 +1263,7 @@ impl Vcpu {
         self.page_blocks.clear();
         self.incoming.clear();
         self.blocks.clear();
+        self.unwatched.clear();
         self.by_guest.clear();
         self.trap_blocks.clear();
         self.by_host.clear();
@@ -1420,6 +1429,19 @@ impl Vcpu {
             }
             return Ok(host + u64::from(out.entry_offset));
         }
+    }
+
+    fn unwatched_continuation(&mut self, key: (u64, Mode, bool, usize), temp: Temp) -> Result<u64, Exit> {
+        if let Some(&id) = self.unwatched.get(&key) {
+            if !self.blocks[id].dead {
+                self.stats.unwatched_reused += 1;
+                return Ok(self.blocks[id].host);
+            }
+        }
+        let host = self.translate_block(key.0, key.1, Some(temp))?;
+        self.stats.unwatched_translated += 1;
+        self.unwatched.insert(key, self.blocks.len() - 1);
+        Ok(host)
     }
 
     /// A checked block's source still matches its snapshot: its entry check ran before its block
@@ -1669,9 +1691,13 @@ impl Vcpu {
                     });
                 }
             }
+            let mut unwatched = None;
             if let Some(r) = self.mem_retry.take() {
                 if (r.pc, r.mode) == (pc, mode) {
                     temp = Some(Temp { skip_hook: true, skip_block_hook: r.reported, skip_mem: r.skip_mem, ..Temp::new(r.cont + 1) });
+                    if r.skip_mem {
+                        unwatched = Some((pc, mode, r.reported, r.cont + 1));
+                    }
                 }
             }
             // After a block hook: continue into the block, unless the hook moved `rip`, replaced the
@@ -1694,7 +1720,10 @@ impl Vcpu {
             let retry_temp = temp;
             let host = match (resume_at, temp.take()) {
                 (Some(body), _) => Ok(body),
-                (None, Some(t)) => self.translate_block(pc, mode, Some(t)),
+                (None, Some(t)) => match unwatched {
+                    Some(key) => self.unwatched_continuation(key, t),
+                    None => self.translate_block(pc, mode, Some(t)),
+                },
                 (None, None) => self.lookup_or_translate(pc, mode),
             };
             let host = match host {

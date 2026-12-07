@@ -337,29 +337,16 @@ impl<'a> Em<'a> {
         self.site(ins.ip(), SiteKind::MemWatch { ins: *ins, tail: 0, cont: 0, reported });
     }
 
-    /// Before an instruction with one explicit memory operand: leave through a `MemWatch` site if
-    /// the first or last page it touches may be watched; otherwise fall through to it. Flags and
-    /// the scratch registers are preserved.
+    /// Before an instruction whose accesses all have addresses LEA computes from the registers
+    /// before it (`guard_accesses`): leave through a `MemWatch` site if the first or last page any
+    /// of them touches may be watched; otherwise fall through to it. Flags and the scratch
+    /// registers are preserved.
     fn mem_guard(&mut self, ins: &Instruction) {
         let pc = ins.ip();
         let x64 = self.x64();
         let ctx = self.env.ctx;
         let (sa, sc, sd, sf) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX), self.slot(SPILL_RDX), self.slot(SPILL_FLAGS));
-        let size = ins.memory_size().size().max(1) as i32;
-        let seg = match seg_of(ins) {
-            Register::FS => Some(OFF_FS_BASE),
-            Register::GS => Some(OFF_GS_BASE),
-            _ => None,
-        };
-        let (base, index) = (ins.memory_base(), ins.memory_index());
-        // The effective address, computed like the instruction does (address size included).
-        // RIP-relative: iced gives the absolute target (the host RIP would be wrong here).
-        let ea = if (base == Register::None || base == Register::RIP || base == Register::EIP) && index == Register::None {
-            None
-        } else {
-            Some(MemoryOperand::new(base, index, ins.memory_index_scale(), ins.memory_displacement64() as i64, ins.memory_displ_size(), false, Register::None))
-        };
-        let absolute = ins.memory_displacement64();
+        let accesses = guard_accesses(ins).expect("a guarded instruction");
         let pages = (ctx + OFF_WATCH_PAGES) as i32;
         let all = ctx + OFF_WATCH_ALL;
         let mut hit = self.a.create_label();
@@ -369,61 +356,86 @@ impl<'a> Em<'a> {
                 a.mov(sa, rax).unwrap();
                 a.mov(sc, rcx).unwrap();
                 a.mov(sd, rdx).unwrap();
-                match ea {
-                    Some(m) => a.add_instruction(Instruction::with2(Code::Lea_r64_m, Register::RCX, m).unwrap()).unwrap(),
-                    None => a.mov(rcx, absolute).unwrap(),
-                }
-                a.lahf().unwrap();
-                a.seto(al).unwrap();
-                a.mov(sf, rax).unwrap();
-                if let Some(off) = seg {
-                    a.add(rcx, qword_ptr(ctx + off)).unwrap();
-                }
-                a.cmp(qword_ptr(all), 0).unwrap();
-                a.jne(hit).unwrap();
-                for last in [false, true] {
-                    if last {
-                        a.lea(rax, qword_ptr(rcx + size - 1)).unwrap();
-                    } else {
-                        a.mov(rax, rcx).unwrap();
-                    }
-                    a.shr(rax, 12).unwrap();
-                    a.mov(edx, eax).unwrap();
-                    a.and(edx, (WATCH_PAGES - 1) as i32).unwrap();
-                    a.cmp(qword_ptr(rdx * 8 + pages), rax).unwrap();
-                    a.je(hit).unwrap();
-                    a.cmp(qword_ptr(rdx * 8 + pages), WATCH_COLLISION as i64 as i32).unwrap();
-                    a.je(hit).unwrap();
-                }
             } else {
                 a.mov(sa, eax).unwrap();
                 a.mov(sc, ecx).unwrap();
                 a.mov(sd, edx).unwrap();
-                match ea {
-                    Some(m) => a.add_instruction(Instruction::with2(Code::Lea_r32_m, Register::ECX, m).unwrap()).unwrap(),
-                    None => a.mov(ecx, absolute as u32).unwrap(),
-                }
-                a.lahf().unwrap();
-                a.seto(al).unwrap();
-                a.mov(sf, eax).unwrap();
-                if let Some(off) = seg {
-                    a.add(ecx, dword_ptr((ctx + off) as u32)).unwrap();
-                }
-                a.cmp(dword_ptr(all as u32), 0).unwrap();
-                a.jne(hit).unwrap();
-                for last in [false, true] {
-                    if last {
-                        a.lea(eax, dword_ptr(ecx + size - 1)).unwrap();
+            }
+            for (n, g) in accesses.iter().enumerate() {
+                if n > 0 {
+                    // The address registers as they were before the instruction.
+                    if x64 {
+                        a.mov(rax, sa).unwrap();
+                        a.mov(rcx, sc).unwrap();
+                        a.mov(rdx, sd).unwrap();
                     } else {
-                        a.mov(eax, ecx).unwrap();
+                        a.mov(eax, sa).unwrap();
+                        a.mov(ecx, sc).unwrap();
+                        a.mov(edx, sd).unwrap();
                     }
-                    a.shr(eax, 12).unwrap();
-                    a.mov(edx, eax).unwrap();
-                    a.and(edx, (WATCH_PAGES - 1) as i32).unwrap();
-                    a.cmp(dword_ptr(edx * 8 + pages), eax).unwrap();
-                    a.je(hit).unwrap();
-                    a.cmp(dword_ptr(edx * 8 + pages), WATCH_COLLISION as u32 as i32).unwrap();
-                    a.je(hit).unwrap();
+                }
+                let lea = if x64 { Code::Lea_r64_m } else { Code::Lea_r32_m };
+                let dst = if x64 { Register::RCX } else { Register::ECX };
+                match g.ea {
+                    Some(m) => a.add_instruction(Instruction::with2(lea, dst, m).unwrap()).unwrap(),
+                    None if x64 => a.mov(rcx, g.absolute).unwrap(),
+                    None => a.mov(ecx, g.absolute as u32).unwrap(),
+                }
+                if n == 0 {
+                    if x64 {
+                        a.lahf().unwrap();
+                        a.seto(al).unwrap();
+                        a.mov(sf, rax).unwrap();
+                    } else {
+                        a.lahf().unwrap();
+                        a.seto(al).unwrap();
+                        a.mov(sf, eax).unwrap();
+                    }
+                }
+                if x64 {
+                    if let Some(off) = g.seg {
+                        a.add(rcx, qword_ptr(ctx + off)).unwrap();
+                    }
+                    if n == 0 {
+                        a.cmp(qword_ptr(all), 0).unwrap();
+                        a.jne(hit).unwrap();
+                    }
+                    for last in [false, true] {
+                        if last {
+                            a.lea(rax, qword_ptr(rcx + g.size - 1)).unwrap();
+                        } else {
+                            a.mov(rax, rcx).unwrap();
+                        }
+                        a.shr(rax, 12).unwrap();
+                        a.mov(edx, eax).unwrap();
+                        a.and(edx, (WATCH_PAGES - 1) as i32).unwrap();
+                        a.cmp(qword_ptr(rdx * 8 + pages), rax).unwrap();
+                        a.je(hit).unwrap();
+                        a.cmp(qword_ptr(rdx * 8 + pages), WATCH_COLLISION as i64 as i32).unwrap();
+                        a.je(hit).unwrap();
+                    }
+                } else {
+                    if let Some(off) = g.seg {
+                        a.add(ecx, dword_ptr((ctx + off) as u32)).unwrap();
+                    }
+                    if n == 0 {
+                        a.cmp(dword_ptr(all as u32), 0).unwrap();
+                        a.jne(hit).unwrap();
+                    }
+                    for last in [false, true] {
+                        if last {
+                            a.lea(eax, dword_ptr(ecx + g.size - 1)).unwrap();
+                        } else {
+                            a.mov(eax, ecx).unwrap();
+                        }
+                        a.shr(eax, 12).unwrap();
+                        a.mov(edx, eax).unwrap();
+                        a.and(edx, (WATCH_PAGES - 1) as i32).unwrap();
+                        a.cmp(dword_ptr(edx * 8 + pages), eax).unwrap();
+                        a.je(hit).unwrap();
+                        a.cmp(dword_ptr(edx * 8 + pages), WATCH_COLLISION as u32 as i32).unwrap();
+                        a.je(hit).unwrap();
+                    }
                 }
             }
         });
@@ -1196,28 +1208,83 @@ pub fn data_accesses(ins: &Instruction) -> Vec<iced_x86::UsedMemory> {
     factory.info(ins).used_memory().iter().filter(|m| m.access() != iced_x86::OpAccess::NoMemAccess).copied().collect()
 }
 
-pub fn mem_class(ins: &Instruction) -> MemClass {
-    let accesses = data_accesses(ins);
-    if accesses.is_empty() {
-        return MemClass::None;
-    }
-    let explicit = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory);
+/// One access an inline guard checks: its address as LEA computes it from the registers before
+/// the instruction (or an absolute one), its size and FS/GS base.
+#[derive(Clone, Copy, Debug)]
+pub struct GuardAccess {
+    pub ea: Option<MemoryOperand>,
+    pub absolute: u64,
+    pub size: i32,
+    pub seg: Option<u64>,
+}
+
+/// The most accesses one guard checks.
+const GUARD_ACCESSES: usize = 4;
+
+/// The accesses of an instruction an inline guard can check before it runs, a superset of what it
+/// touches (a masked or broadcast operand whole), or None if one needs the dispatcher: an address
+/// LEA can't form (XLAT's AL, VSIB, 16-bit indexes), a size iced doesn't give, REP strings (their
+/// span), ENTER (its frame copies), and instructions the dispatcher emulates.
+pub fn guard_accesses(ins: &Instruction) -> Option<Vec<GuardAccess>> {
     let segment_register = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register());
-    let size = ins.memory_size().size();
-    // The guard recomputes the address with LEA: a GPR index only (not XLAT's AL).
-    let index = ins.memory_index();
-    let lea_index = index == Register::None || index.is_gpr32() || index.is_gpr64();
-    if ins.flow_control() == FlowControl::Next
-        && lea_index
-        && accesses.len() == 1
-        && explicit
-        && !ins.is_vsib()
-        && ins.op_mask() == Register::None
-        && (1..=64).contains(&size)
-        && !segment_register
-        && !is_fpu_env_save(ins)
-        && !ins.is_string_instruction()
+    if ins.is_vsib()
+        || segment_register
+        || is_fpu_env_save(ins)
+        || is_far(ins)
+        || ins.mnemonic() == Mnemonic::Enter
+        || (ins.is_string_instruction() && (ins.has_rep_prefix() || ins.has_repne_prefix()))
+        || matches!(ins.flow_control(), FlowControl::Interrupt | FlowControl::Exception)
     {
+        return None;
+    }
+    let accesses = data_accesses(ins);
+    if accesses.is_empty() || accesses.len() > GUARD_ACCESSES {
+        return None;
+    }
+    let gpr = |r: Register| r.is_gpr16() || r.is_gpr32() || r.is_gpr64();
+    accesses
+        .iter()
+        .map(|m| {
+            let size = m.memory_size().size();
+            let (base, index) = (m.base(), m.index());
+            if !(1..=64).contains(&size) || !(base == Register::None || base == Register::RIP || base == Register::EIP || gpr(base)) {
+                return None;
+            }
+            if !(index == Register::None || index.is_gpr32() || index.is_gpr64()) {
+                return None;
+            }
+            let seg = match m.segment() {
+                Register::FS => Some(OFF_FS_BASE),
+                Register::GS => Some(OFF_GS_BASE),
+                _ => None,
+            };
+            let disp = m.displacement() as i64;
+            let (ea, absolute) = if base == Register::RIP || base == Register::EIP {
+                // iced gives the absolute target (the host RIP would be wrong here).
+                (None, ins.ip_rel_memory_address())
+            } else if base == Register::None && index == Register::None {
+                (None, m.displacement())
+            } else {
+                let displ_size = if disp == 0 {
+                    0
+                } else if i8::try_from(disp).is_ok() {
+                    1
+                } else if base.is_gpr64() || index.is_gpr64() {
+                    8
+                } else {
+                    4
+                };
+                (Some(MemoryOperand::new(base, index, m.scale(), disp, displ_size, false, Register::None)), 0)
+            };
+            Some(GuardAccess { ea, absolute, size: size as i32, seg })
+        })
+        .collect()
+}
+
+pub fn mem_class(ins: &Instruction) -> MemClass {
+    if data_accesses(ins).is_empty() {
+        MemClass::None
+    } else if guard_accesses(ins).is_some() {
         MemClass::Guarded
     } else {
         MemClass::Exit
@@ -1801,7 +1868,7 @@ mod mem_class_tests {
 
     /// Every iced instruction: one with a data access is never `MemClass::None`, one without is
     /// (explicit memory operands that access nothing are listed), and `Guarded` instructions are
-    /// exactly those a single inline check covers.
+    /// exactly those whose every access an inline check covers.
     #[test]
     fn every_iced_code_is_classified() {
         let mut counts = [0usize; 3];
@@ -1838,13 +1905,27 @@ mod mem_class_tests {
                 no_access.push(ins.mnemonic());
             }
             if class == MemClass::Guarded {
-                assert!(explicit && accesses.len() == 1 && ins.flow_control() == FlowControl::Next, "{code:?}");
-                assert!(!ins.is_vsib() && !ins.is_string_instruction() && ins.memory_size().size() > 0, "{code:?}");
-                let index = ins.memory_index();
-                assert!(index == Register::None || index.is_gpr32() || index.is_gpr64(), "{code:?}");
+                // The guard checks each access iced reports, at its full size.
+                let guarded = guard_accesses(&ins).expect("guarded");
+                assert_eq!(guarded.len(), accesses.len(), "{code:?}");
+                for (g, m) in guarded.iter().zip(&accesses) {
+                    assert_eq!(g.size as usize, m.memory_size().size(), "{code:?}");
+                    if let Some(ea) = g.ea {
+                        // Translated with the guest's address registers (samples of 32-bit-only
+                        // codes use 64-bit ones).
+                        let wide = ea.base.is_gpr64() || ea.index.is_gpr64();
+                        let (bitness, lea, dst) = if wide { (64, Code::Lea_r64_m, Register::RCX) } else { (32, Code::Lea_r32_m, Register::ECX) };
+                        let mut encoder = iced_x86::Encoder::new(bitness);
+                        assert!(encoder.encode(&Instruction::with2(lea, dst, ea).unwrap(), 0x1000).is_ok(), "{code:?}: the guard's LEA {ea:?}");
+                    }
+                    assert!(m.index() == Register::None || m.index().is_gpr32() || m.index().is_gpr64(), "{code:?}");
+                }
+                assert!(!ins.is_vsib() && !is_far(&ins) && !is_fpu_env_save(&ins), "{code:?}");
             }
-            // Implicit stack, string and table accesses always exit to the dispatcher.
-            if accesses.len() > 1 || ins.is_string_instruction() || ins.is_stack_instruction() {
+            // REP strings (their span), ENTER (its frame copies), gathers and scatters, and what
+            // the dispatcher emulates always exit to the dispatcher.
+            let rep_string = ins.is_string_instruction() && (ins.has_rep_prefix() || ins.has_repne_prefix());
+            if !accesses.is_empty() && (rep_string || ins.mnemonic() == Mnemonic::Enter || ins.is_vsib() || is_far(&ins)) {
                 assert_eq!(class, MemClass::Exit, "{code:?}");
             }
         }

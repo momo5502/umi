@@ -258,6 +258,11 @@ impl Vcpu {
         if ins.op_mask() != Register::None {
             return self.plan_masked(ins).map(|p| (p, None));
         }
+        Ok((self.iced_footprint(ins, &used)?, None))
+    }
+
+    /// The accesses iced reports, at their full size (reads before writes).
+    fn iced_footprint(&self, ins: &Instruction, used: &[iced_x86::UsedMemory]) -> Result<Vec<Planned>, &'static str> {
         let mut out = Vec::new();
         for m in used {
             let mut size = m.memory_size().size();
@@ -284,7 +289,16 @@ impl Vcpu {
         // writes of the same instruction except where the architecture says otherwise (ENTER is
         // planned separately).
         out.sort_by_key(|p| p.kind == MemAccess::Write);
-        Ok((out, None))
+        Ok(out)
+    }
+
+    /// An instruction the planner refuses may still run unwatched: when iced's footprint for it (a
+    /// masked operand whole, a broadcast element) is known and overlaps no watched range.
+    fn may_touch_watched(&self, ins: &Instruction) -> bool {
+        match self.iced_footprint(ins, &translate::data_accesses(ins)) {
+            Ok(plan) => plan.iter().any(|p| self.watched(p.kind, p.addr, p.size)),
+            Err(_) => true,
+        }
     }
 
     fn rep_count(&self, ins: &Instruction) -> u64 {
@@ -501,7 +515,8 @@ impl Vcpu {
         }
         let (plan, lanes) = match self.plan(&ins) {
             Ok(p) => p,
-            Err(reason) => return MemNext::Exit(Exit::Unsupported { pc, reason }),
+            Err(reason) if epoch.is_some() || self.may_touch_watched(&ins) => return MemNext::Exit(Exit::Unsupported { pc, reason }),
+            Err(_) => (Vec::new(), None),
         };
         // A REP instruction is watched if any element of any iteration may be.
         let spans: Vec<(MemAccess, u64, u64)> = plan.iter().flat_map(|p| self.spans(&ins, p).into_iter().map(move |(a, n)| (p.kind, a, n))).collect();

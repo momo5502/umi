@@ -689,3 +689,93 @@ fn reporting_a_rep_in_parts_does_not_refire_its_hooks() {
         ]
     );
 }
+
+#[test]
+fn unwatched_stack_and_string_instructions_stay_translated() {
+    // A loop of call/ret, push/pop and a REP store, none of it touching the watched range.
+    const ROUNDS: u64 = 100;
+    let mut g = guest(0x1348_0000, Mode::X64, |a, data| {
+        let mut top = a.create_label();
+        let mut f = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.call(f).unwrap();
+        a.push(rax).unwrap();
+        a.pop(rax).unwrap();
+        a.mov(ecx, 4).unwrap();
+        a.mov(rdi, data + 0x800).unwrap();
+        let stos = label(a);
+        a.rep().stosb().unwrap();
+        a.dec(r8).unwrap();
+        a.jnz(top).unwrap();
+        a.syscall().unwrap();
+        a.set_label(&mut f).unwrap();
+        a.ret().unwrap();
+        vec![stos]
+    });
+    g.cpu.state_mut().gpr[reg::R8] = ROUNDS;
+    watch_all(&mut g.cpu, &[(g.data + 0x8000, g.data + 0x8008)]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    let s = &g.cpu.stats;
+    // Only the REP store leaves the translated code (its span is checked by the dispatcher); the
+    // block continuing after it is translated once.
+    assert_eq!((s.mem_watch_exits, s.mem_steps), (ROUNDS, 0));
+    assert_eq!((s.unwatched_translated, s.unwatched_reused), (1, ROUNDS - 1));
+    assert!(s.blocks_translated < 10, "{}", s.blocks_translated);
+}
+
+#[test]
+fn x86_stack_accesses_are_watched_through_the_inline_check() {
+    let mut g = guest(0x134C_0000, Mode::X86, |a, _| {
+        let push = label(a);
+        a.push(eax).unwrap();
+        let call = label(a);
+        let mut f = a.create_label();
+        a.call(f).unwrap();
+        let end = label(a);
+        a.int3().unwrap();
+        a.set_label(&mut f).unwrap();
+        a.ret().unwrap();
+        vec![push, call, end]
+    });
+    let [push, call, end] = g.at[..] else { unreachable!() };
+    let top = g.stack;
+    g.cpu.state_mut().gpr[reg::RAX] = 0x1122_3344;
+    watch_all(&mut g.cpu, &[(top - 4, top)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: push, next: call });
+    assert_eq!(events(&g.cpu), vec![(W, top - 4, 4, 0x1122_3344u32.to_le_bytes().to_vec())]);
+    // call and ret use [esp-8], unwatched (on the watched page, so checked by the dispatcher).
+    assert!(matches!(g.cpu.run(), Exit::Interrupt { pc, .. } if pc == end));
+    assert_eq!(g.cpu.stats.mem_steps, 1);
+}
+
+#[test]
+fn unplannable_masked_instructions_are_refused_only_where_they_may_touch_watched_memory() {
+    if !std::arch::is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    // Masked arithmetic: its footprint is the whole operand (whether masked-off elements are
+    // read isn't modeled); with an embedded broadcast, the one element.
+    let mut g = guest(0x1350_0000, Mode::X64, |a, data| {
+        let add = label(a);
+        a.vaddps(zmm2.k1(), zmm1, zmmword_ptr(data)).unwrap();
+        let bcst = label(a);
+        a.vaddps(zmm3.k1(), zmm1, dword_bcst(data + 0x80)).unwrap();
+        a.syscall().unwrap();
+        vec![add, bcst]
+    });
+    let [add, bcst] = g.at[..] else { unreachable!() };
+    let d = g.data;
+    set_k(&mut g.cpu, 1, 1);
+    // On the same pages, overlapping neither: both run.
+    watch_all(&mut g.cpu, &[(d + 0x40, d + 0x80), (d + 0x84, d + 0x100)]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.stats.mem_steps, 0);
+    // Overlapping the operand past the one enabled element, or the broadcast element: refused
+    // before running.
+    for (pc, range) in [(add, (d + 0x3C, d + 0x40)), (bcst, (d + 0x83, d + 0x84))] {
+        g.cpu.state_mut().rip = pc;
+        watch_all(&mut g.cpu, &[range]);
+        assert!(matches!(g.cpu.run(), Exit::Unsupported { pc: p, .. } if p == pc));
+        assert_eq!(g.cpu.state().rip, pc);
+    }
+}
