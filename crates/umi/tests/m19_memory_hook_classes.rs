@@ -278,9 +278,6 @@ fn x87_sse_and_xsave_state() {
         assert_eq!(g.cpu.run(), Exit::Memory { pc, next });
         assert_eq!(shape(&g.cpu), vec![(kind, addr, size)], "{pc:#x}");
     }
-    // The stored FIP is the guest's (the dispatcher fixes it after the native save): the event
-    // has the final bytes.
-    let mut now = [0u8; 512];
     // XSAVE with every component requested: legacy region, header, then the extended components.
     let st = g.cpu.state_mut();
     (st.gpr[reg::RAX], st.gpr[reg::RDX]) = (u64::from(u32::MAX), u64::from(u32::MAX));
@@ -290,9 +287,12 @@ fn x87_sse_and_xsave_state() {
     assert_eq!((ev[1].0, ev[1].1, ev[1].2), (W, d + 0x1200, 64));
     assert!(ev.len() > 2, "AVX state at least");
     assert!(ev.windows(2).all(|w| w[0].1 < w[1].1));
+    // The stored FIP is the guest's (the dispatcher fixes it after the native save): the event
+    // has the final bytes.
     for (_, addr, size, data) in &ev {
-        g.engine.read(*addr, &mut now[..*size]).unwrap();
-        assert_eq!(&now[..*size], &data[..]);
+        let mut now = vec![0u8; *size];
+        g.engine.read(*addr, &mut now).unwrap();
+        assert_eq!(&now, data);
     }
     assert_eq!(g.cpu.run(), Exit::Memory { pc: xr, next: end });
     let back: Vec<_> = shape(&g.cpu).into_iter().map(|(_, a, n)| (a, n)).collect();
