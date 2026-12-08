@@ -569,11 +569,16 @@ impl Vcpu {
     /// must be capturable).
     fn host_watched(&self, kind: MemAccess, addr: u64, len: u64, size: u64) -> bool {
         let end = addr.saturating_add(len);
-        let reach = size.saturating_sub(1);
         self.watch[kind as usize].iter().any(|&(s, e)| {
             let (lo, hi) = (s.max(addr), e.min(end));
-            let (lo, hi) = (lo.saturating_sub(reach).max(addr), hi.saturating_add(reach).min(end));
-            lo < hi && s.max(addr) < e.min(end) && self.engine.host_only(lo, hi - lo)
+            if lo >= hi {
+                return false;
+            }
+            // Expand to exactly the REP elements containing watched bytes, not into their
+            // unwatched neighbours.
+            let lo = addr + (lo - addr) / size * size;
+            let hi = addr.saturating_add((hi - addr).div_ceil(size).saturating_mul(size)).min(end);
+            self.engine.host_only(lo, hi - lo)
         })
     }
 

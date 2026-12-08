@@ -632,10 +632,11 @@ fn a_watched_access_running_into_host_memory_is_refused_before_it_runs() {
         a.mov(dword_ptr(rdi), eax).unwrap();
         let stos = label(a);
         a.rep().stosd().unwrap();
+        let end = label(a);
         a.syscall().unwrap();
-        vec![load, store, stos]
+        vec![load, store, stos, end]
     });
-    let [load, store, stos] = g.at[..] else { unreachable!() };
+    let [load, store, stos, end] = g.at[..] else { unreachable!() };
     g.engine.map_external(p, 0x2000, Prot::RW).unwrap();
     g.engine.unmap_range(p + 0x1000, 0x1000).unwrap();
     // Only guest bytes are watched; each access starts in them and ends in host memory.
@@ -650,6 +651,17 @@ fn a_watched_access_running_into_host_memory_is_refused_before_it_runs() {
     }
     let off = (p - host.as_ptr() as u64) as usize;
     assert_eq!(&host[off + 0xFFE..off + 0x1002], &[0u8; 4]);
+
+    // A watch on the last byte of the final guest element does not make the adjacent, unwatched
+    // host element part of that access. The first store is reported and the second runs normally.
+    g.cpu.set_memory_watch(R, &[]);
+    g.cpu.set_memory_watch(W, &[(p + 0xFFF, p + 0x1000)]);
+    let st = g.cpu.state_mut();
+    (st.rip, st.gpr[reg::RDI], st.gpr[reg::RCX], st.gpr[reg::RAX]) = (stos, p + 0xFFC, 2, 0x1122_3344);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: stos, next: end });
+    assert_eq!(events(&g.cpu), vec![(W, p + 0xFFC, 4, 0x1122_3344u32.to_le_bytes().to_vec())]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { pc, .. } if pc == end));
+    assert_eq!(&host[off + 0xFFC..off + 0x1004], &[0x44, 0x33, 0x22, 0x11, 0x44, 0x33, 0x22, 0x11]);
     g.engine.unmap_range(p, 0x1000).unwrap();
 }
 
