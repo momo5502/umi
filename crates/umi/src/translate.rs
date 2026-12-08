@@ -1153,6 +1153,27 @@ fn label_id_matches_iced_label_branches() {
     assert_eq!(bytes, [0x66, 0x67, 0xE3, 0x03, 0x67, 0xE3, 0x00, 0x90]);
 }
 
+#[cfg(test)]
+#[test]
+fn guard_of_16_bit_addressing_keeps_a_16_bit_displacement() {
+    // mov eax, [bx+0x1234]; mov eax, [bp-0x7000]; mov eax, [si+0x12]
+    let bytes = [0x67, 0x8B, 0x87, 0x34, 0x12, 0x67, 0x8B, 0x86, 0x00, 0x90, 0x67, 0x8B, 0x44, 0x12];
+    let mut dec = Decoder::with_ip(32, &bytes, 0x1000, DecoderOptions::NONE);
+    let mut sizes = Vec::new();
+    for ins in &mut dec {
+        assert_eq!(mem_class(&ins), MemClass::Guarded, "{ins:?}");
+        let ea = guard_accesses(&ins).unwrap()[0].ea.unwrap();
+        sizes.push(ea.displ_size);
+        let lea = Instruction::with2(Code::Lea_r32_m, Register::ECX, ea).unwrap();
+        let mut a = CodeAssembler::new(32).unwrap();
+        a.add_instruction(lea).unwrap();
+        let out = a.assemble(0).unwrap_or_else(|e| panic!("{ins:?}: {e}"));
+        let back = Decoder::with_ip(32, &out, 0, DecoderOptions::NONE).decode();
+        assert_eq!((back.memory_base(), back.memory_index(), back.memory_displacement32()), (ins.memory_base(), ins.memory_index(), ins.memory_displacement32()), "{ins:?}");
+    }
+    assert_eq!(sizes, [2, 2, 1]);
+}
+
 /// How a memory watch treats an opmasked (AVX-512) instruction with a memory operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaskedMem {
@@ -1271,6 +1292,8 @@ pub fn guard_accesses(ins: &Instruction) -> Option<Vec<GuardAccess>> {
                     1
                 } else if base.is_gpr64() || index.is_gpr64() {
                     8
+                } else if base.is_gpr16() || index.is_gpr16() {
+                    2
                 } else {
                     4
                 };

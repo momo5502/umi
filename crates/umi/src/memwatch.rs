@@ -519,8 +519,8 @@ impl Vcpu {
             Err(_) => (Vec::new(), None),
         };
         // A REP instruction is watched if any element of any iteration may be.
-        let spans: Vec<(MemAccess, u64, u64)> = plan.iter().flat_map(|p| self.spans(&ins, p).into_iter().map(move |(a, n)| (p.kind, a, n))).collect();
-        let hit = spans.iter().any(|&(k, a, n)| self.watched(k, a, n.min(usize::MAX as u64) as usize));
+        let spans: Vec<(MemAccess, u64, u64, u64)> = plan.iter().flat_map(|p| self.spans(&ins, p).into_iter().map(move |(a, n)| (p.kind, a, n, p.size as u64))).collect();
+        let hit = spans.iter().any(|&(k, a, n, _)| self.watched(k, a, n.min(usize::MAX as u64) as usize));
         if !hit && epoch.is_none() {
             // Nothing watched: run it and the rest of its block.
             self.mem_retry = Some(MemRetry { pc, mode, cont, reported, skip_mem: true });
@@ -534,7 +534,7 @@ impl Vcpu {
         // Every watched byte any iteration may touch must be capturable (guest-mapped): refuse
         // host memory before the first iteration runs. Conservative for REPE/REPNE, which may stop
         // before reaching it.
-        if rep(&ins) && spans.iter().any(|&(k, a, n)| self.host_watched(k, a, n)) {
+        if rep(&ins) && spans.iter().any(|&(k, a, n, size)| self.host_watched(k, a, n, size)) {
             return MemNext::Exit(Exit::Unsupported { pc, reason: "memory watch: a watched access to host memory outside guest mappings" });
         }
         let step = MemStep { pc, mode, ins, cont, reported, plan: Vec::new(), pre: Vec::new(), lanes: None, committed: 0, iterations: 0, _epoch: epoch };
@@ -564,13 +564,16 @@ impl Vcpu {
         rep_spans(p.addr, p.size as u64, self.rep_count(ins), space, self.state().rflags & 0x400 != 0)
     }
 
-    /// Whether watched bytes of `kind` in `[addr, addr+len)` include host memory outside guest
-    /// mappings.
-    fn host_watched(&self, kind: MemAccess, addr: u64, len: u64) -> bool {
+    /// Whether an access of `size` bytes within `[addr, addr+len)` that touches a watched byte
+    /// of `kind` may also touch host memory outside guest mappings (any byte of such an access
+    /// must be capturable).
+    fn host_watched(&self, kind: MemAccess, addr: u64, len: u64, size: u64) -> bool {
         let end = addr.saturating_add(len);
+        let reach = size.saturating_sub(1);
         self.watch[kind as usize].iter().any(|&(s, e)| {
             let (lo, hi) = (s.max(addr), e.min(end));
-            lo < hi && self.engine.host_only(lo, hi - lo)
+            let (lo, hi) = (lo.saturating_sub(reach).max(addr), hi.saturating_add(reach).min(end));
+            lo < hi && s.max(addr) < e.min(end) && self.engine.host_only(lo, hi - lo)
         })
     }
 
@@ -580,7 +583,7 @@ impl Vcpu {
         // Every byte of a watched access is either in guest mappings (always capturable) or not
         // host memory at all (the instruction faults). Host memory outside guest mappings can't
         // be captured: refuse it before anything runs.
-        if plan.iter().any(|p| self.host_watched(p.kind, p.addr, p.size as u64)) {
+        if plan.iter().any(|p| self.host_watched(p.kind, p.addr, p.size as u64, p.size as u64)) {
             return Err(Exit::Unsupported { pc, reason: "memory watch: a watched access to host memory outside guest mappings" });
         }
         self.stats.mem_steps += 1;

@@ -622,6 +622,38 @@ fn a_rep_reaching_watched_host_memory_is_refused_before_its_first_iteration() {
 }
 
 #[test]
+fn a_watched_access_running_into_host_memory_is_refused_before_it_runs() {
+    let mut host = vec![0u8; 0x4000];
+    let p = (host.as_mut_ptr() as u64 + 0xFFF) & !0xFFF;
+    let mut g = guest(0x1342_0000, Mode::X64, |a, _| {
+        let load = label(a);
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        let store = label(a);
+        a.mov(dword_ptr(rdi), eax).unwrap();
+        let stos = label(a);
+        a.rep().stosd().unwrap();
+        a.syscall().unwrap();
+        vec![load, store, stos]
+    });
+    let [load, store, stos] = g.at[..] else { unreachable!() };
+    g.engine.map_external(p, 0x2000, Prot::RW).unwrap();
+    g.engine.unmap_range(p + 0x1000, 0x1000).unwrap();
+    // Only guest bytes are watched; each access starts in them and ends in host memory.
+    g.cpu.set_memory_watch(R, &[(p + 0xFF0, p + 0x1000)]);
+    g.cpu.set_memory_watch(W, &[(p + 0xFF0, p + 0x1000)]);
+    for (at, count) in [(load, 0), (store, 0), (stos, 1)] {
+        let st = g.cpu.state_mut();
+        (st.rip, st.gpr[reg::RDI], st.gpr[reg::RCX], st.gpr[reg::RAX]) = (at, p + 0xFFE, count, 0x1122_3344);
+        assert!(matches!(g.cpu.run(), Exit::Unsupported { pc, .. } if pc == at), "{at:#x}");
+        let st = g.cpu.state();
+        assert_eq!((st.rip, st.gpr[reg::RDI], st.gpr[reg::RAX]), (at, p + 0xFFE, 0x1122_3344), "nothing ran");
+    }
+    let off = (p - host.as_ptr() as u64) as usize;
+    assert_eq!(&host[off + 0xFFE..off + 0x1002], &[0u8; 4]);
+    g.engine.unmap_range(p, 0x1000).unwrap();
+}
+
+#[test]
 fn xrstor_runs_under_the_epoch_and_avx_only_requests_include_mxcsr() {
     let mut g = guest(0x1340_0000, Mode::X64, |a, data| {
         let xs = label(a);
