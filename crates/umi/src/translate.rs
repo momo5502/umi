@@ -719,6 +719,7 @@ impl<'a> Em<'a> {
         let addr64 = self.mode == Mode::X64 && !uses32;
         let repe = ins.has_repe_prefix() && matches!(ins.mnemonic(), Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
         let repne = ins.has_repne_prefix();
+        let x64 = self.mode == Mode::X64;
         let mut done = self.a.create_label();
         let jz = |a: &mut CodeAssembler| {
             if addr64 {
@@ -726,6 +727,9 @@ impl<'a> Em<'a> {
             } else if uses16 {
                 // a16 o32: iced's jcxz is o16, which would truncate EIP.
                 a.add_instruction(Instruction::with_branch(Code::Jcxz_rel8_32, label_id(done)).unwrap()).unwrap();
+            } else if x64 {
+                // a32 in 64-bit code: iced's jecxz is the 16/32-bit form.
+                a.add_instruction(Instruction::with_branch(Code::Jecxz_rel8_64, label_id(done)).unwrap()).unwrap();
             } else {
                 a.jecxz(done).unwrap();
             }

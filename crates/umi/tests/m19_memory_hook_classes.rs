@@ -596,6 +596,28 @@ fn a16_rep_counts_with_cx_and_keeps_the_high_half_of_ecx() {
 }
 
 #[test]
+fn a_rep_element_below_the_index_wrap_stays_contiguous() {
+    // 67 66 F3 AB: rep stosw with 32-bit addressing in 64-bit mode. EDI = 0xFFFFFFFF: the element
+    // is linear 0xFFFFFFFF and 0x1_0000_0000 (only the next element's index wraps).
+    let mut g = guest(0x1344_0000, Mode::X64, |a, _| {
+        let stos = label(a);
+        a.db(&[0x67, 0x66, 0xF3, 0xAB]).unwrap();
+        let end = label(a);
+        a.int3().unwrap();
+        vec![stos, end]
+    });
+    let [stos, end] = g.at[..] else { unreachable!() };
+    g.engine.map(0xFFFF_F000, 0x2000, Prot::RW).unwrap();
+    let st = g.cpu.state_mut();
+    (st.gpr[reg::RDI], st.gpr[reg::RCX], st.gpr[reg::RAX]) = (0xFFFF_FFFF, 1, 0x1234);
+    // Only the element's second byte is watched.
+    g.cpu.set_memory_watch(W, &[(0x1_0000_0000, 0x1_0000_0001)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: stos, next: end });
+    assert_eq!(events(&g.cpu), vec![(W, 0xFFFF_FFFF, 2, vec![0x34, 0x12])]);
+    g.engine.unmap_range(0xFFFF_F000, 0x2000).unwrap();
+}
+
+#[test]
 fn a_rep_reaching_watched_host_memory_is_refused_before_its_first_iteration() {
     // Host memory right above a guest page: map both, then unmap the upper one (external memory
     // stays the embedder's).
