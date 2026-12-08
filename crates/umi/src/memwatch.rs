@@ -562,8 +562,7 @@ impl Vcpu {
         } else {
             1 << 32
         };
-        let linear: u128 = 1 << self.mode.bitness();
-        rep_spans(p.addr, p.size as u64, self.rep_count(ins), space, linear, self.state().rflags & 0x400 != 0)
+        rep_spans(p.addr, p.size as u64, self.rep_count(ins), space, self.state().rflags & 0x400 != 0)
     }
 
     /// Whether an access of `size` bytes within `[addr, addr+len)` that touches a watched byte
@@ -791,11 +790,11 @@ impl Vcpu {
 
 /// The linear ranges `count` `size`-byte elements cover, starting at `addr` and stepping up or
 /// `down`. Element starts wrap at the index `space`; each element's bytes are contiguous, so one
-/// starting just below the wrap runs past it. Linear addresses wrap at `linear`.
-fn rep_spans(addr: u64, size: u64, count: u64, space: u128, linear: u128, down: bool) -> Vec<(u64, u64)> {
+/// starting just below the wrap runs past it (bytes past 2^64 aren't represented).
+fn rep_spans(addr: u64, size: u64, count: u64, space: u128, down: bool) -> Vec<(u64, u64)> {
     let size = u128::from(size);
     let n = u128::from(count) * size;
-    let mut spans = if n >= space {
+    let spans = if n >= space {
         // Every start with the first one's residue: one whole index cycle from it.
         vec![(u128::from(addr) % size, space)]
     } else {
@@ -808,13 +807,10 @@ fn rep_spans(addr: u64, size: u64, count: u64, space: u128, linear: u128, down: 
         }
         spans
     };
-    spans = spans
-        .into_iter()
-        .flat_map(|(a, len)| if a + len > linear { vec![(a, linear - a), (0, a + len - linear)] } else { vec![(a, len)] })
-        .collect();
-    // 2^64 bytes don't fit one length.
+    // Bytes past 2^64 aren't represented, and 2^64 bytes don't fit one length.
     spans
         .into_iter()
+        .map(|(a, len)| (a, len.min((1 << 64) - a)))
         .flat_map(|(a, len)| {
             if len > u128::from(u64::MAX) {
                 vec![(a as u64, (len / 2) as u64), ((a + len / 2) as u64, (len - len / 2) as u64)]
@@ -862,30 +858,32 @@ mod tests {
 
     #[test]
     fn rep_spans_wrap_at_the_address_size() {
-        const L64: u128 = 1 << 64;
         // Ascending through the top of a 16-bit index.
-        assert_eq!(rep_spans(0xFFF0, 1, 0x20, 1 << 16, L64, false), vec![(0xFFF0, 0x10), (0, 0x10)]);
+        assert_eq!(rep_spans(0xFFF0, 1, 0x20, 1 << 16, false), vec![(0xFFF0, 0x10), (0, 0x10)]);
         // Descending from the bottom of a 32-bit index.
-        assert_eq!(rep_spans(0x8, 4, 4, 1 << 32, L64, true), vec![(0xFFFF_FFFC, 4), (0, 0xC)]);
-        assert_eq!(rep_spans(0x100, 8, 4, 1 << 32, L64, true), vec![(0xE8, 0x20)]);
+        assert_eq!(rep_spans(0x8, 4, 4, 1 << 32, true), vec![(0xFFFF_FFFC, 4), (0, 0xC)]);
+        assert_eq!(rep_spans(0x100, 8, 4, 1 << 32, true), vec![(0xE8, 0x20)]);
         // Counts covering the whole index space, its last byte included.
         let covers = |spans: Vec<(u64, u64)>, byte: u64| spans.iter().any(|&(a, n)| byte >= a && byte - a < n);
-        assert_eq!(rep_spans(5, 2, 0x1_0000, 1 << 16, L64, false), vec![(1, 0x1_0000)]);
-        assert_eq!(rep_spans(6, 4, 0x1_0000, 1 << 16, L64, true), vec![(2, 0x1_0000)]);
-        assert_eq!(rep_spans(1, 2, 1 << 31, 1 << 32, 1 << 32, false), vec![(1, 0xFFFF_FFFF), (0, 1)]);
-        assert_eq!(rep_spans(0, 8, 1 << 61, 1 << 64, L64, false), vec![(0, 1 << 63), (1 << 63, 1 << 63)]);
-        assert!(covers(rep_spans(5, 2, 0x1_0000, 1 << 16, L64, false), 0xFFFF));
-        assert!(covers(rep_spans(7, 4, 1 << 30, 1 << 32, L64, true), 0xFFFF_FFFF));
-        assert!(covers(rep_spans(0, 8, 1 << 61, 1 << 64, L64, false), u64::MAX));
-        assert_eq!(rep_spans(u64::MAX - 1, 1, 4, 1 << 64, L64, false), vec![(u64::MAX - 1, 2), (0, 2)]);
+        assert_eq!(rep_spans(5, 2, 0x1_0000, 1 << 16, false), vec![(1, 0x1_0000)]);
+        assert_eq!(rep_spans(6, 4, 0x1_0000, 1 << 16, true), vec![(2, 0x1_0000)]);
+        assert_eq!(rep_spans(1, 2, 1 << 31, 1 << 32, false), vec![(1, 1 << 32)]);
+        assert_eq!(rep_spans(0, 8, 1 << 61, 1 << 64, false), vec![(0, 1 << 63), (1 << 63, 1 << 63)]);
+        assert!(covers(rep_spans(5, 2, 0x1_0000, 1 << 16, false), 0xFFFF));
+        assert!(covers(rep_spans(7, 4, 1 << 30, 1 << 32, true), 0xFFFF_FFFF));
+        assert!(covers(rep_spans(0, 8, 1 << 61, 1 << 64, false), u64::MAX));
+        assert_eq!(rep_spans(u64::MAX - 1, 1, 4, 1 << 64, false), vec![(u64::MAX - 1, 2), (0, 2)]);
         // An element starting one byte below the top of the index stays contiguous past it (16-bit
         // addressing under a flat segment); only the next element's start wraps.
-        assert_eq!(rep_spans(0xFFFF, 2, 1, 1 << 16, L64, false), vec![(0xFFFF, 2)]);
-        assert_eq!(rep_spans(0xFFFF, 2, 3, 1 << 16, L64, false), vec![(0xFFFF, 2), (1, 4)]);
-        assert_eq!(rep_spans(0x1, 2, 2, 1 << 16, L64, true), vec![(0xFFFF, 2), (1, 2)]);
-        assert_eq!(rep_spans(0xFFFF_FFFE, 4, 2, 1 << 32, L64, false), vec![(0xFFFF_FFFE, 4), (2, 4)]);
-        assert!(covers(rep_spans(1, 2, 0x1_0000, 1 << 16, L64, false), 0x1_0000));
-        // A 32-bit guest's linear addresses wrap too.
-        assert_eq!(rep_spans(0xFFFF_FFFF, 2, 1, 1 << 32, 1 << 32, false), vec![(0xFFFF_FFFF, 1), (0, 1)]);
+        assert_eq!(rep_spans(0xFFFF, 2, 1, 1 << 16, false), vec![(0xFFFF, 2)]);
+        assert_eq!(rep_spans(0xFFFF, 2, 3, 1 << 16, false), vec![(0xFFFF, 2), (1, 4)]);
+        assert_eq!(rep_spans(0x1, 2, 2, 1 << 16, true), vec![(0xFFFF, 2), (1, 2)]);
+        assert_eq!(rep_spans(0xFFFF_FFFE, 4, 2, 1 << 32, false), vec![(0xFFFF_FFFE, 4), (2, 4)]);
+        assert!(covers(rep_spans(1, 2, 0x1_0000, 1 << 16, false), 0x1_0000));
+        // A 32-bit index's element stays contiguous past 2^32; at 2^64 its high bytes are dropped,
+        // and later elements still restart at the bottom.
+        assert_eq!(rep_spans(0xFFFF_FFFF, 2, 1, 1 << 32, false), vec![(0xFFFF_FFFF, 2)]);
+        assert_eq!(rep_spans(u64::MAX, 2, 2, 1 << 64, false), vec![(u64::MAX, 1), (1, 2)]);
+        assert_eq!(rep_spans(3, 4, 1 << 62, 1 << 64, false), vec![(3, u64::MAX - 2)]);
     }
 }
