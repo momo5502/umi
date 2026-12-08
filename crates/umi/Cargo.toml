@@ -6,7 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "decoder", "encoder", "block_encoder", "instr_info"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "decoder", "encoder", "block_encoder", "instr_info", "op_code_info"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
@@ -15,5 +15,5 @@ windows-sys.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "block_encoder"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "block_encoder", "op_code_info"] }
 windows-sys.workspace = true

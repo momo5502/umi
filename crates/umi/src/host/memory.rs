@@ -143,6 +143,23 @@ pub fn host_executable(addr: u64, len: u64) -> bool {
     true
 }
 
+/// Whether any of `[addr, addr+len)` is committed host memory (whatever its protection).
+pub fn host_mapped(addr: u64, len: u64) -> bool {
+    let end = addr.saturating_add(len);
+    let mut a = addr;
+    while a < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        if unsafe { VirtualQuery(a as *const _, &mut mbi, core::mem::size_of_val(&mbi)) } == 0 {
+            return false;
+        }
+        if mbi.State == MEM_COMMIT {
+            return true;
+        }
+        a = (mbi.BaseAddress as u64).saturating_add(mbi.RegionSize as u64);
+    }
+    false
+}
+
 pub fn flush_icache(addr: u64, size: usize) {
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(GetCurrentProcess(), addr as *const _, size);
