@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Memory::*;
 
 const PAGE: u64 = 0x1000;
 const GRANULE: u64 = 0x1_0000;
+const MEM_WRITE_WATCH: u32 = 0x0020_0000;
 
 struct Reservation {
     size: u64,
