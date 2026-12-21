@@ -1382,7 +1382,7 @@ impl Vcpu {
                     slot
                 } else {
                     let index = self.coverage_pcs.len();
-                    if index % self.coverage_slab_size == 0 {
+                    if index.is_multiple_of(self.coverage_slab_size) {
                         let slab = LowRegion::new(self.coverage_slab_size)
                             .map_err(|_| Exit::Unsupported { pc, reason: "coverage slot allocation failed" })?;
                         assert!(slab.base.checked_add(slab.size as u64).is_some_and(|end| end <= 0x8000_0000));
