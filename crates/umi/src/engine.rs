@@ -744,6 +744,11 @@ pub struct Vcpu {
     /// Block -> link sites patched to jump into it.
     incoming: HashMap<usize, HashSet<usize>>,
     policy: Policy,
+    coverage_slots: HashMap<u64, u64>,
+    coverage_pcs: Vec<u64>,
+    coverage_ranges: Vec<(u64, u64)>,
+    coverage_slabs: Vec<LowRegion>,
+    coverage_slab_size: usize,
     /// Total instruction budget beyond the current chunk (`None` = unlimited).
     budget: Option<u64>,
     /// After an `Exit::Hook`, the next run starts with this instruction without its hook (and
@@ -1022,6 +1027,11 @@ impl Vcpu {
             page_blocks: HashMap::new(),
             incoming: HashMap::new(),
             policy: Policy::default(),
+            coverage_slots: HashMap::new(),
+            coverage_pcs: Vec::new(),
+            coverage_ranges: Vec::new(),
+            coverage_slabs: Vec::new(),
+            coverage_slab_size: COVERAGE_SLAB_SIZE,
             budget: None,
             hook_skip: None,
             block_resume: None,
@@ -1219,6 +1229,40 @@ impl Vcpu {
         self.set_policy(|p| p.block_hook = on);
     }
 
+    /// Instrument block entries within half-open guest address ranges without exiting to the host.
+    pub fn set_coverage_ranges(&mut self, ranges: &[(u64, u64)]) {
+        if self.coverage_ranges != ranges {
+            for (&pc, &slot) in &self.coverage_slots {
+                if !ranges.iter().any(|&(start, end)| pc >= start && pc < end) {
+                    unsafe { *(slot as *mut u8) = 0 };
+                }
+            }
+            self.coverage_ranges.clear();
+            self.coverage_ranges.extend_from_slice(ranges);
+            self.set_policy(|p| p.coverage_ranges = ranges.to_vec());
+        }
+    }
+
+    pub fn coverage_slot_count(&self) -> usize {
+        self.coverage_pcs.len()
+    }
+
+    /// Return distinct block addresses hit since the previous drain and rearm their slots.
+    pub fn take_coverage_hits(&mut self) -> Vec<u64> {
+        let mut hits = Vec::new();
+        for (slab, pcs) in self.coverage_slabs.iter().zip(self.coverage_pcs.chunks(self.coverage_slab_size)) {
+            let bytes = unsafe { core::slice::from_raw_parts_mut(slab.base as *mut u8, pcs.len()) };
+            for (&pc, byte) in pcs.iter().zip(bytes) {
+                if *byte != 0 {
+                    hits.push(pc);
+                    *byte = 0;
+                }
+            }
+        }
+        hits.sort_unstable();
+        hits
+    }
+
     /// Make `insn` exit with `Exit::Trap` instead of executing natively.
     pub fn set_trap(&mut self, insn: TrapInsn, on: bool) {
         if self.policy.traps.contains(&insn) == on {
@@ -1333,6 +1377,27 @@ impl Vcpu {
             // A block from guest-writable code (or reaching into it) checks its own source.
             let checked = self.engine.is_unprotected_code(page) || self.engine.is_unprotected_code(page + PAGE);
             let engine = self.engine.clone();
+            let coverage_slot = if self.coverage_ranges.iter().any(|&(start, end)| pc >= start && pc < end) {
+                let slot = if let Some(&slot) = self.coverage_slots.get(&pc) {
+                    slot
+                } else {
+                    let index = self.coverage_pcs.len();
+                    if index % self.coverage_slab_size == 0 {
+                        let slab = LowRegion::new(self.coverage_slab_size)
+                            .map_err(|_| Exit::Unsupported { pc, reason: "coverage slot allocation failed" })?;
+                        assert!(slab.base.checked_add(slab.size as u64).is_some_and(|end| end <= 0x8000_0000));
+                        self.coverage_slabs.push(slab);
+                    }
+                    let slot = self.coverage_slabs[index / self.coverage_slab_size].base
+                        + (index % self.coverage_slab_size) as u64;
+                    self.coverage_slots.insert(pc, slot);
+                    self.coverage_pcs.push(pc);
+                    slot
+                };
+                Some(slot)
+            } else {
+                None
+            };
             let exec = move |a: u64, l: u64| engine.is_executable(a, l);
             let env = Env {
                 ctx: self.ctx as u64,
@@ -1343,6 +1408,7 @@ impl Vcpu {
                 executable: &exec,
                 first_site: self.sites.len(),
                 policy: &self.policy,
+                coverage_slot,
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
                 skip_block_hook: temp.is_some_and(|t| t.skip_block_hook),
                 skip_mem_at: temp.filter(|t| t.skip_mem).map(|_| pc),
@@ -2348,5 +2414,39 @@ impl Pieces {
 
     fn as_slice(&self) -> impl Iterator<Item = (u64, u64, Mapping)> + '_ {
         self.items[..self.len].iter().map(|&(a, n, m)| (a, n, m.unwrap()))
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_slots_remain_stable_across_slab_growth_and_flush() {
+        let engine = Engine::new().unwrap();
+        let first = 0x1C00_0000;
+        let second = first + PAGE;
+        engine.map(first, 2 * PAGE, Prot::RX).unwrap();
+        engine.write(first, &[0x0F, 0x05]).unwrap();
+        engine.write(second, &[0x0F, 0x05]).unwrap();
+        let mut cpu = Vcpu::new(&engine).unwrap();
+        cpu.coverage_slab_size = 1;
+        cpu.set_coverage_ranges(&[(first, second + 2)]);
+        cpu.translate_block(first, Mode::X64, None).unwrap();
+        let original = cpu.coverage_slots[&first];
+        cpu.translate_block(second, Mode::X64, None).unwrap();
+        assert_ne!(original, cpu.coverage_slots[&second]);
+        cpu.state_mut().rip = first;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        cpu.state_mut().rip = second;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        assert_eq!(cpu.take_coverage_hits(), vec![first, second]);
+        cpu.flush();
+        cpu.translate_block(first, Mode::X64, None).unwrap();
+        assert_eq!(cpu.coverage_slots[&first], original);
+        cpu.state_mut().rip = first;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        assert_eq!(cpu.take_coverage_hits(), vec![first]);
+        assert_eq!(cpu.coverage_slot_count(), 2);
     }
 }
