@@ -156,6 +156,33 @@ pub enum Exit {
     /// (which is the branch target for a taken branch). TF stays set in `CpuState::rflags`; the
     /// embedder clears it to stop stepping.
     SingleStep { pc: u64, next: u64 },
+    /// A basic-block hook (see `Vcpu::set_block_hook`) fired before the guest block at `pc`
+    /// (`rip == pc`): the block spans `size` bytes and `insns` instructions. The next `run` executes
+    /// that block without firing the hook again, unless `rip` was changed.
+    Block { pc: u64, size: u32, insns: u32 },
+    /// The instruction at `pc` completed and made data accesses that overlap watched ranges (see
+    /// `Vcpu::set_memory_watch`); `Vcpu::memory_events` lists them. Registers and memory are as
+    /// after the instruction, but `rip == pc`: the next `run` continues at `next`, unless `rip` was
+    /// changed.
+    Memory { pc: u64, next: u64 },
+}
+
+/// The kind of a watched data access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemAccess {
+    Read,
+    Write,
+}
+
+/// A watched data access of the instruction an `Exit::Memory` reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemEvent<'a> {
+    pub kind: MemAccess,
+    /// Where the access starts, and its whole architectural size.
+    pub addr: u64,
+    pub size: usize,
+    /// The bytes read (as the instruction consumed them) or written (as committed).
+    pub data: &'a [u8],
 }
 
 /// Instructions that can be trapped instead of executing natively.
@@ -178,7 +205,9 @@ impl Exit {
             | Exit::Hook { pc }
             | Exit::Trap { pc, .. }
             | Exit::SegmentLoad { pc, .. }
-            | Exit::SingleStep { pc, .. } => Some(pc),
+            | Exit::SingleStep { pc, .. }
+            | Exit::Block { pc, .. }
+            | Exit::Memory { pc, .. } => Some(pc),
             Exit::BudgetExhausted | Exit::Stopped => None,
         }
     }

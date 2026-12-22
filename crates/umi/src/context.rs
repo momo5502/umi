@@ -11,6 +11,15 @@ pub const SPILL_RCX: usize = 1;
 pub const SPILL_RDX: usize = 2;
 /// Scratch register of a segment-override rewrite (which register is recorded in `Meta::seg`).
 pub const SPILL_SEG: usize = 4;
+/// Guest flags (LAHF/SETO image) saved by a memory-watch guard.
+pub const SPILL_FLAGS: usize = 5;
+
+/// Entries of the watched-page table (a power of two).
+pub const WATCH_PAGES: usize = 4096;
+/// A watched-page table entry that matches no page.
+pub const WATCH_EMPTY: u64 = u64::MAX;
+/// A watched-page table entry shared by several watched pages: every page that maps to it may hit.
+pub const WATCH_COLLISION: u64 = u64::MAX - 1;
 
 /// Room for the largest XSAVE area of current CPUs (AMX tile data alone is 8 KiB).
 pub const XSAVE_CAPACITY: usize = 16384;
@@ -53,6 +62,12 @@ pub struct Context {
     /// Instruction budget left in the current chunk (low dword, signed; counted blocks only).
     pub remaining: u64,
     pub xsave: Xsave,
+    /// Nonzero: every data access may hit a memory watch (the watched ranges are too large for
+    /// `watch_pages`).
+    pub watch_all: u64,
+    /// Watched guest pages, direct-mapped by page number: the page, `WATCH_EMPTY` or
+    /// `WATCH_COLLISION`. A watched page is never missing (false positives only).
+    pub watch_pages: [u64; WATCH_PAGES],
     /// FXSAVE scratch: cache code stores the full x87 state here right after a guest state save,
     /// so the FIP fixup sees the untruncated host FIP.
     pub fx_scratch: FxArea,
@@ -85,6 +100,8 @@ pub const OFF_STOP: u64 = offset_of!(Context, stop) as u64;
 pub const OFF_REMAINING: u64 = offset_of!(Context, remaining) as u64;
 pub const OFF_XSAVE: u64 = offset_of!(Context, xsave) as u64;
 pub const OFF_FX_SCRATCH: u64 = offset_of!(Context, fx_scratch) as u64;
+pub const OFF_WATCH_ALL: u64 = offset_of!(Context, watch_all) as u64;
+pub const OFF_WATCH_PAGES: u64 = offset_of!(Context, watch_pages) as u64;
 
 const _: () = assert!(OFF_XSAVE.is_multiple_of(64));
 

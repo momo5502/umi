@@ -61,6 +61,15 @@ pub enum SiteKind {
     CheckFail { pc: u64, lo: u64, hi: u64, entry: bool, tail: usize },
     /// Block-entry stop poll saw a stop request. Nothing of the block has executed.
     Stop { pc: u64 },
+    /// Basic-block hook at the block's entry, after its checks and budget charge: report
+    /// `Exit::Block`; the block continues at `body` (a host address; an offset into the block's
+    /// code until it is placed).
+    BlockHook { pc: u64, size: u32, insns: u32, body: u64 },
+    /// Memory watch: the instruction `ins` may access watched memory. Nothing of it has run.
+    /// `tail`: charged guest instructions of the block from `ins` on (0 for an uncounted block);
+    /// `cont`: guest instructions of the block after `ins`; `reported`: the block was reported
+    /// to a basic-block hook.
+    MemWatch { ins: Instruction, tail: usize, cont: usize, reported: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +131,13 @@ pub struct Env<'a> {
     pub policy: &'a Policy,
     /// Translate the block at this PC without its execution hook (the hook already fired).
     pub skip_hook_at: Option<u64>,
+    /// Translate the block without its basic-block hook (the hook already fired).
+    pub skip_block_hook: bool,
+    /// Translate the instruction at this PC without its memory watch check (it was checked).
+    pub skip_mem_at: Option<u64>,
+    /// A one-instruction step: like single-step translation (no direct links or IBL hits), so
+    /// the dispatcher sees the instruction complete.
+    pub step: bool,
     /// Instruction limit for this block (MAX_BLOCK_INSNS, or less for a budget tail).
     pub max_insns: usize,
     /// Checked code: the block's source page is writable without protection, so the block checks its
@@ -142,6 +158,10 @@ pub struct Policy {
     pub global_hook: bool,
     /// Exit before instructions in these [start, end) ranges.
     pub hooks: Vec<(u64, u64)>,
+    /// Exit with `Exit::Block` at the entry of every block.
+    pub block_hook: bool,
+    /// Check data accesses against the vCPU's watched pages (see `MemClass`).
+    pub mem_watch: bool,
     /// Instructions that exit instead of executing natively.
     pub traps: Vec<TrapInsn>,
     /// The guest's TF is set: one-instruction blocks, no direct links or IBL hits, so every
@@ -204,6 +224,8 @@ struct Em<'a> {
     checks: Vec<(CodeLabel, CodeLabel, u64, u64, bool)>,
     /// The block contains an instruction `Policy::traps` can select (so trap changes affect it).
     trappable: bool,
+    /// Where the block continues after its basic-block hook exit.
+    block_body: Option<CodeLabel>,
 }
 
 impl<'a> Em<'a> {
@@ -222,6 +244,7 @@ impl<'a> Em<'a> {
             source: Vec::new(),
             checks: Vec::new(),
             trappable: false,
+            block_body: None,
         }
     }
 
@@ -307,6 +330,156 @@ impl<'a> Em<'a> {
         self.site(pc, SiteKind::Exit { exit, resume });
     }
 
+    /// Leave before `ins` for the dispatcher to check its accesses against the watched ranges.
+    fn mem_watch_site(&mut self, ins: &Instruction) {
+        // A block that skips its hook was reported before (it continues a reported block).
+        let reported = self.env.policy.block_hook || self.env.skip_block_hook;
+        self.site(ins.ip(), SiteKind::MemWatch { ins: *ins, tail: 0, cont: 0, reported });
+    }
+
+    /// Before an instruction whose accesses all have addresses LEA computes from the registers
+    /// before it (`guard_accesses`): leave through a `MemWatch` site if the first or last page any
+    /// of them touches may be watched; otherwise fall through to it. Flags and the scratch
+    /// registers are preserved.
+    fn mem_guard(&mut self, ins: &Instruction) {
+        let pc = ins.ip();
+        let x64 = self.x64();
+        let ctx = self.env.ctx;
+        let (sa, sc, sd, sf) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX), self.slot(SPILL_RDX), self.slot(SPILL_FLAGS));
+        let accesses = guard_accesses(ins).expect("a guarded instruction");
+        let pages = (ctx + OFF_WATCH_PAGES) as i32;
+        let all = ctx + OFF_WATCH_ALL;
+        let mut hit = self.a.create_label();
+        let mut done = self.a.create_label();
+        self.op(pc, 0, |a| {
+            if x64 {
+                a.mov(sa, rax).unwrap();
+                a.mov(sc, rcx).unwrap();
+                a.mov(sd, rdx).unwrap();
+            } else {
+                a.mov(sa, eax).unwrap();
+                a.mov(sc, ecx).unwrap();
+                a.mov(sd, edx).unwrap();
+            }
+            for (n, g) in accesses.iter().enumerate() {
+                if n > 0 {
+                    // The address registers as they were before the instruction.
+                    if x64 {
+                        a.mov(rax, sa).unwrap();
+                        a.mov(rcx, sc).unwrap();
+                        a.mov(rdx, sd).unwrap();
+                    } else {
+                        a.mov(eax, sa).unwrap();
+                        a.mov(ecx, sc).unwrap();
+                        a.mov(edx, sd).unwrap();
+                    }
+                }
+                let lea = if x64 { Code::Lea_r64_m } else { Code::Lea_r32_m };
+                let dst = if x64 { Register::RCX } else { Register::ECX };
+                match g.ea {
+                    Some(m) => a.add_instruction(Instruction::with2(lea, dst, m).unwrap()).unwrap(),
+                    None if x64 => a.mov(rcx, g.absolute).unwrap(),
+                    None => a.mov(ecx, g.absolute as u32).unwrap(),
+                }
+                if n == 0 {
+                    if x64 {
+                        a.lahf().unwrap();
+                        a.seto(al).unwrap();
+                        a.mov(sf, rax).unwrap();
+                    } else {
+                        a.lahf().unwrap();
+                        a.seto(al).unwrap();
+                        a.mov(sf, eax).unwrap();
+                    }
+                }
+                if x64 {
+                    if let Some(off) = g.seg {
+                        a.add(rcx, qword_ptr(ctx + off)).unwrap();
+                    }
+                    if n == 0 {
+                        a.cmp(qword_ptr(all), 0).unwrap();
+                        a.jne(hit).unwrap();
+                    }
+                    for last in [false, true] {
+                        if last {
+                            a.lea(rax, qword_ptr(rcx + g.size - 1)).unwrap();
+                        } else {
+                            a.mov(rax, rcx).unwrap();
+                        }
+                        a.shr(rax, 12).unwrap();
+                        a.mov(edx, eax).unwrap();
+                        a.and(edx, (WATCH_PAGES - 1) as i32).unwrap();
+                        a.cmp(qword_ptr(rdx * 8 + pages), rax).unwrap();
+                        a.je(hit).unwrap();
+                        a.cmp(qword_ptr(rdx * 8 + pages), WATCH_COLLISION as i64 as i32).unwrap();
+                        a.je(hit).unwrap();
+                    }
+                } else {
+                    if let Some(off) = g.seg {
+                        a.add(ecx, dword_ptr((ctx + off) as u32)).unwrap();
+                    }
+                    if n == 0 {
+                        a.cmp(dword_ptr(all as u32), 0).unwrap();
+                        a.jne(hit).unwrap();
+                    }
+                    for last in [false, true] {
+                        if last {
+                            a.lea(eax, dword_ptr(ecx + g.size - 1)).unwrap();
+                        } else {
+                            a.mov(eax, ecx).unwrap();
+                        }
+                        a.shr(eax, 12).unwrap();
+                        a.mov(edx, eax).unwrap();
+                        a.and(edx, (WATCH_PAGES - 1) as i32).unwrap();
+                        a.cmp(dword_ptr(edx * 8 + pages), eax).unwrap();
+                        a.je(hit).unwrap();
+                        a.cmp(dword_ptr(edx * 8 + pages), WATCH_COLLISION as u32 as i32).unwrap();
+                        a.je(hit).unwrap();
+                    }
+                }
+            }
+        });
+        let restore = |a: &mut CodeAssembler| {
+            if x64 {
+                a.mov(rax, sf).unwrap();
+                a.add(al, 0x7F).unwrap();
+                a.sahf().unwrap();
+                a.mov(rax, sa).unwrap();
+                a.mov(rcx, sc).unwrap();
+                a.mov(rdx, sd).unwrap();
+            } else {
+                a.mov(eax, sf).unwrap();
+                a.add(al, 0x7F).unwrap();
+                a.sahf().unwrap();
+                a.mov(eax, sa).unwrap();
+                a.mov(ecx, sc).unwrap();
+                a.mov(edx, sd).unwrap();
+            }
+        };
+        self.op(pc, 0, |a| {
+            restore(a);
+            a.jmp(done).unwrap();
+            a.set_label(&mut hit).unwrap();
+            restore(a);
+        });
+        self.mem_watch_site(ins);
+        self.op(pc, 0, |a| {
+            a.set_label(&mut done).unwrap();
+            a.zero_bytes().unwrap();
+        });
+    }
+
+    /// The basic-block hook exit; the block's body follows it (size and count filled in by `finish`).
+    fn block_hook(&mut self, pc: u64) {
+        self.site(pc, SiteKind::BlockHook { pc, size: 0, insns: 0, body: 0 });
+        let mut body = self.a.create_label();
+        self.op(pc, 0, |a| {
+            a.set_label(&mut body).unwrap();
+            a.zero_bytes().unwrap();
+        });
+        self.block_body = Some(body);
+    }
+
     fn constant(&mut self, value: u64) -> CodeLabel {
         let l = self.a.create_label();
         self.consts.push((l, value));
@@ -331,7 +504,7 @@ impl<'a> Em<'a> {
     /// table entry for the low 16 bits of the target. Every entry points at the IBL prologue of
     /// some block (which checks that it is the right one) or at the miss stub. Flags-free.
     fn ibl_tail(&mut self, pc: u64) {
-        if self.env.policy.single_step {
+        if self.env.policy.single_step || self.env.step {
             // Always take the miss path: the dispatcher must see every instruction.
             let (mode, ctx, exit_stub) = (self.mode, self.env.ctx, self.env.exit_stub);
             let (sa, sc) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX));
@@ -539,21 +712,35 @@ impl<'a> Em<'a> {
         one.set_has_rep_prefix(false);
         one.set_has_repe_prefix(false);
         one.set_has_repne_prefix(false);
-        // The counter is RCX unless an address-size override makes it ECX (string operands via ESI/EDI).
+        // The counter follows the address size: RCX, ECX, or CX (16-bit addressing in x86 code,
+        // which keeps ECX[31:16]).
         let uses32 = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemoryESEDI | OpKind::MemorySegESI | OpKind::MemorySegEDI));
+        let uses16 = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemoryESDI | OpKind::MemorySegSI | OpKind::MemorySegDI));
         let addr64 = self.mode == Mode::X64 && !uses32;
         let repe = ins.has_repe_prefix() && matches!(ins.mnemonic(), Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
         let repne = ins.has_repne_prefix();
+        let x64 = self.mode == Mode::X64;
         let mut done = self.a.create_label();
-        self.op(pc, 0, |a| {
+        let jz = |a: &mut CodeAssembler| {
             if addr64 {
                 a.jrcxz(done).unwrap();
+            } else if uses16 {
+                // a16 o32: iced's jcxz is o16, which would truncate EIP.
+                a.add_instruction(Instruction::with_branch(Code::Jcxz_rel8_32, label_id(done)).unwrap()).unwrap();
+            } else if x64 {
+                // a32 in 64-bit code: iced's jecxz is the 16/32-bit form.
+                a.add_instruction(Instruction::with_branch(Code::Jecxz_rel8_64, label_id(done)).unwrap()).unwrap();
             } else {
                 a.jecxz(done).unwrap();
             }
+        };
+        self.op(pc, 0, |a| {
+            jz(a);
             a.add_instruction(one).unwrap();
             if addr64 {
                 a.lea(rcx, qword_ptr(rcx - 1)).unwrap();
+            } else if uses16 {
+                a.lea(cx, ptr(ecx - 1)).unwrap();
             } else {
                 a.lea(ecx, dword_ptr(ecx - 1)).unwrap();
             }
@@ -562,11 +749,7 @@ impl<'a> Em<'a> {
             } else if repne {
                 a.je(done).unwrap(); // repne stops when ZF = 1
             }
-            if addr64 {
-                a.jrcxz(done).unwrap();
-            } else {
-                a.jecxz(done).unwrap();
-            }
+            jz(a);
         });
         self.link(pc, pc, None); // iterations remain: step again at the same instruction
         self.op(pc, 0, |a| {
@@ -919,6 +1102,222 @@ fn needs_seg_rewrite(ins: &Instruction) -> bool {
         && !matches!(ins.mnemonic(), Mnemonic::Lea | Mnemonic::Nop)
 }
 
+/// How a memory watch treats an instruction (see `Policy::mem_watch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemClass {
+    /// No data access (including `lea`, prefetches and cache maintenance).
+    None,
+    /// One explicit memory operand of a static size, in a non-branching instruction: an inline
+    /// check of the pages it touches decides whether it leaves through a `MemWatch` site.
+    Guarded,
+    /// Any other data access: the instruction always leaves through a `MemWatch` site, and the
+    /// dispatcher checks its accesses exactly.
+    Exit,
+}
+
+/// Instructions with data accesses a memory watch can't follow (their footprint depends on state
+/// it doesn't model), and that a supported host doesn't run in user mode anyway.
+pub fn mem_watch_exclusion(ins: &Instruction) -> Option<&'static str> {
+    use Mnemonic::*;
+    match ins.mnemonic() {
+        // VIA PadLock / Zhaoxin: #UD on Intel and AMD.
+        Xstore | Xstore_alt | Xcryptecb | Xcryptcbc | Xcryptctr | Xcryptcfb | Xcryptofb | Xsha1 | Xsha256 | Xsha512 | Xsha512_alt | Montmul
+        | Ccs_hash | Ccs_encrypt => Some("memory watch: VIA/Zhaoxin instruction"),
+        // AMD LWP (removed from current CPUs), and CPL 0 only.
+        Llwpcb | Rdmsrlist | Wrmsrlist | Pbndkb => Some("memory watch: privileged or obsolete instruction"),
+        // AMX: rows and stride come from the tile configuration.
+        Tileloadd | Tileloaddt1 | Tilestored => Some("memory watch: AMX tile load/store"),
+        _ => None,
+    }
+}
+
+/// The branch target a `CodeAssembler` label stands for in an `Instruction` (iced keeps it
+/// private; its `Debug` output carries it). Checked against iced's own label branches in a test.
+fn label_id(label: CodeLabel) -> u64 {
+    let text = format!("{label:?}");
+    let digits = text.split("id: ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next());
+    digits.and_then(|d| d.parse().ok()).expect("iced CodeLabel debug format")
+}
+
+#[cfg(test)]
+#[test]
+fn label_id_matches_iced_label_branches() {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let _ = a.create_label();
+    let mut l = a.create_label();
+    a.jcxz(l).unwrap();
+    a.add_instruction(Instruction::with_branch(Code::Jcxz_rel8_32, label_id(l)).unwrap()).unwrap();
+    a.set_label(&mut l).unwrap();
+    a.nop().unwrap();
+    let ins = a.instructions();
+    assert_eq!(ins[0].near_branch_target(), ins[1].near_branch_target());
+    // iced's jcxz is o16 (66 67 E3: a taken branch truncates EIP); ours is a16 o32 (67 E3), and
+    // both resolved to the label.
+    let bytes = a.assemble(0x1000).unwrap();
+    assert_eq!(bytes, [0x66, 0x67, 0xE3, 0x03, 0x67, 0xE3, 0x00, 0x90]);
+}
+
+#[cfg(test)]
+#[test]
+fn guard_of_16_bit_addressing_keeps_a_16_bit_displacement() {
+    // mov eax, [bx+0x1234]; mov eax, [bp-0x7000]; mov eax, [si+0x12]
+    let bytes = [0x67, 0x8B, 0x87, 0x34, 0x12, 0x67, 0x8B, 0x86, 0x00, 0x90, 0x67, 0x8B, 0x44, 0x12];
+    let mut dec = Decoder::with_ip(32, &bytes, 0x1000, DecoderOptions::NONE);
+    let mut sizes = Vec::new();
+    for ins in &mut dec {
+        assert_eq!(mem_class(&ins), MemClass::Guarded, "{ins:?}");
+        let ea = guard_accesses(&ins).unwrap()[0].ea.unwrap();
+        sizes.push(ea.displ_size);
+        let lea = Instruction::with2(Code::Lea_r32_m, Register::ECX, ea).unwrap();
+        let mut a = CodeAssembler::new(32).unwrap();
+        a.add_instruction(lea).unwrap();
+        let out = a.assemble(0).unwrap_or_else(|e| panic!("{ins:?}: {e}"));
+        let back = Decoder::with_ip(32, &out, 0, DecoderOptions::NONE).decode();
+        assert_eq!((back.memory_base(), back.memory_index(), back.memory_displacement32()), (ins.memory_base(), ins.memory_index(), ins.memory_displacement32()), "{ins:?}");
+    }
+    assert_eq!(sizes, [2, 2, 1]);
+}
+
+/// How a memory watch treats an opmasked (AVX-512) instruction with a memory operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskedMem {
+    /// Element-wise moves (scalar ones use mask bit 0).
+    Move,
+    /// Widening loads and narrowing stores: one memory element per lane.
+    Convert,
+    /// Broadcast loads: lane `i` reads memory element `i % elements`.
+    Broadcast,
+    /// Compress/expand: the first popcount(mask) memory elements.
+    Contiguous,
+    /// Gathers and scatters (lane addresses).
+    Vsib,
+    /// Not supported: whether masked-off elements are read depends on the instruction's
+    /// exception class (fault suppression), which isn't modeled.
+    Excluded,
+}
+
+pub fn masked_mem(code: Code) -> MaskedMem {
+    use Mnemonic::*;
+    use iced_x86::OpCodeOperandKind as K;
+    let info = code.op_code();
+    if (0..info.op_count()).any(|i| {
+        matches!(info.op_kind(i), K::mem_vsib32x | K::mem_vsib64x | K::mem_vsib32y | K::mem_vsib64y | K::mem_vsib32z | K::mem_vsib64z)
+    }) {
+        return MaskedMem::Vsib;
+    }
+    match code.mnemonic() {
+        Vmovaps | Vmovapd | Vmovups | Vmovupd | Vmovdqa32 | Vmovdqa64 | Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovss | Vmovsd
+        | Vmovsh => MaskedMem::Move,
+        Vpmovqb | Vpmovsqb | Vpmovusqb | Vpmovqw | Vpmovsqw | Vpmovusqw | Vpmovqd | Vpmovsqd | Vpmovusqd | Vpmovdb | Vpmovsdb | Vpmovusdb
+        | Vpmovdw | Vpmovsdw | Vpmovusdw | Vpmovwb | Vpmovswb | Vpmovuswb | Vpmovzxbw | Vpmovzxbd | Vpmovzxbq | Vpmovzxwd | Vpmovzxwq
+        | Vpmovzxdq | Vpmovsxbw | Vpmovsxbd | Vpmovsxbq | Vpmovsxwd | Vpmovsxwq | Vpmovsxdq => MaskedMem::Convert,
+        Vbroadcastss | Vbroadcastsd | Vbroadcastf32x2 | Vbroadcastf32x4 | Vbroadcastf64x2 | Vbroadcastf32x8 | Vbroadcastf64x4
+        | Vbroadcasti32x2 | Vbroadcasti32x4 | Vbroadcasti64x2 | Vbroadcasti32x8 | Vbroadcasti64x4 | Vpbroadcastb | Vpbroadcastw
+        | Vpbroadcastd | Vpbroadcastq => MaskedMem::Broadcast,
+        Vcompressps | Vcompresspd | Vpcompressb | Vpcompressw | Vpcompressd | Vpcompressq | Vexpandps | Vexpandpd | Vpexpandb | Vpexpandw
+        | Vpexpandd | Vpexpandq => MaskedMem::Contiguous,
+        _ => MaskedMem::Excluded,
+    }
+}
+
+/// The data accesses an instruction makes (iced's instruction info: explicit and implicit).
+pub fn data_accesses(ins: &Instruction) -> Vec<iced_x86::UsedMemory> {
+    use Mnemonic::*;
+    if matches!(
+        ins.mnemonic(),
+        Lea | Nop | Prefetch | Prefetchw | Prefetchwt1 | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2 | Clflush | Clflushopt | Clwb | Cldemote
+    ) {
+        return Vec::new();
+    }
+    let mut factory = InstructionInfoFactory::new();
+    factory.info(ins).used_memory().iter().filter(|m| m.access() != iced_x86::OpAccess::NoMemAccess).copied().collect()
+}
+
+/// One access an inline guard checks: its address as LEA computes it from the registers before
+/// the instruction (or an absolute one), its size and FS/GS base.
+#[derive(Clone, Copy, Debug)]
+pub struct GuardAccess {
+    pub ea: Option<MemoryOperand>,
+    pub absolute: u64,
+    pub size: i32,
+    pub seg: Option<u64>,
+}
+
+/// The most accesses one guard checks.
+const GUARD_ACCESSES: usize = 4;
+
+/// The accesses of an instruction an inline guard can check before it runs, a superset of what it
+/// touches (a masked or broadcast operand whole), or None if one needs the dispatcher: an address
+/// LEA can't form (XLAT's AL, VSIB, 16-bit indexes), a size iced doesn't give, REP strings (their
+/// span), ENTER (its frame copies), and instructions the dispatcher emulates.
+pub fn guard_accesses(ins: &Instruction) -> Option<Vec<GuardAccess>> {
+    let segment_register = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_segment_register());
+    if ins.is_vsib()
+        || segment_register
+        || is_fpu_env_save(ins)
+        || is_far(ins)
+        || ins.mnemonic() == Mnemonic::Enter
+        || (ins.is_string_instruction() && (ins.has_rep_prefix() || ins.has_repne_prefix()))
+        || matches!(ins.flow_control(), FlowControl::Interrupt | FlowControl::Exception)
+    {
+        return None;
+    }
+    let accesses = data_accesses(ins);
+    if accesses.is_empty() || accesses.len() > GUARD_ACCESSES {
+        return None;
+    }
+    let gpr = |r: Register| r.is_gpr16() || r.is_gpr32() || r.is_gpr64();
+    accesses
+        .iter()
+        .map(|m| {
+            let size = m.memory_size().size();
+            let (base, index) = (m.base(), m.index());
+            if !(1..=64).contains(&size) || !(base == Register::None || base == Register::RIP || base == Register::EIP || gpr(base)) {
+                return None;
+            }
+            if !(index == Register::None || index.is_gpr32() || index.is_gpr64()) {
+                return None;
+            }
+            let seg = match m.segment() {
+                Register::FS => Some(OFF_FS_BASE),
+                Register::GS => Some(OFF_GS_BASE),
+                _ => None,
+            };
+            let disp = m.displacement() as i64;
+            let (ea, absolute) = if base == Register::RIP || base == Register::EIP {
+                // iced gives the absolute target (the host RIP would be wrong here).
+                (None, ins.ip_rel_memory_address())
+            } else if base == Register::None && index == Register::None {
+                (None, m.displacement())
+            } else {
+                let displ_size = if disp == 0 {
+                    0
+                } else if i8::try_from(disp).is_ok() {
+                    1
+                } else if base.is_gpr64() || index.is_gpr64() {
+                    8
+                } else if base.is_gpr16() || index.is_gpr16() {
+                    2
+                } else {
+                    4
+                };
+                (Some(MemoryOperand::new(base, index, m.scale(), disp, displ_size, false, Register::None)), 0)
+            };
+            Some(GuardAccess { ea, absolute, size: size as i32, seg })
+        })
+        .collect()
+}
+
+pub fn mem_class(ins: &Instruction) -> MemClass {
+    if data_accesses(ins).is_empty() {
+        MemClass::None
+    } else if guard_accesses(ins).is_some() {
+        MemClass::Guarded
+    } else {
+        MemClass::Exit
+    }
+}
+
 /// A GPR (by index) that the instruction neither reads nor writes, explicitly or implicitly.
 fn scratch_for(ins: &Instruction, mode: Mode) -> Option<usize> {
     let mut factory = InstructionInfoFactory::new();
@@ -992,7 +1391,7 @@ pub fn is_fpu_env_save(ins: &Instruction) -> bool {
     matches!(ins.mnemonic(), Fnstenv | Fstenv | Fnsave | Fsave | Fxsave | Fxsave64 | Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64 | Xsaves | Xsaves64)
 }
 
-fn is_far(ins: &Instruction) -> bool {
+pub fn is_far(ins: &Instruction) -> bool {
     use Mnemonic::*;
     matches!(ins.mnemonic(), Retf | Iret | Iretd | Iretq)
         || matches!(ins.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32)
@@ -1024,13 +1423,17 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     if policy.counted {
         em.entry_check(pc);
     }
+    // After the entry checks: a block that doesn't run (stop, budget, changed source) isn't reported.
+    if policy.block_hook && !env.skip_block_hook {
+        em.block_hook(pc);
+    }
     let mut ip = pc;
     let mut count = 0;
     let mut guest_pcs = Vec::new();
     // Where the block falls through to if it ends without a branch.
     let mut fallthrough: Option<u64> = None;
 
-    let max_insns = if policy.single_step { 1 } else { env.max_insns };
+    let max_insns = if policy.single_step || env.step { 1 } else { env.max_insns };
     while count < max_insns {
         // A hooked instruction starts its own block.
         if count > 0 && policy.hooked(ip) {
@@ -1099,6 +1502,15 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
             if !(reach(env.cache_lo) && reach(env.cache_hi)) {
                 em.exit_site(ip, Exit::Unsupported { pc: ip, reason: "RIP-relative operand out of cache reach (far lowering not implemented yet)" }, ip);
                 break;
+            }
+        }
+        if policy.mem_watch && env.skip_mem_at != Some(ip) {
+            match mem_class(&ins) {
+                MemClass::None => {}
+                MemClass::Guarded => em.mem_guard(&ins),
+                // The block goes on as without the watch (its extent is what a block hook
+                // reports); the dispatcher continues after the site in a temporary block.
+                MemClass::Exit => em.mem_watch_site(&ins),
             }
         }
         if is_far(&ins) {
@@ -1195,7 +1607,7 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         }
 
         // Single-stepping a REP string instruction: one iteration per step, like the hardware.
-        if policy.single_step && (ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix()) && ins.is_string_instruction() {
+        if (policy.single_step || env.step) && (ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix()) && ins.is_string_instruction() {
             em.rep_step(&ins);
             break;
         }
@@ -1396,7 +1808,18 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
         sites.push((*id, Site { kind: *kind, patch: (off + len - 4) as u64, mode, orig: None }));
     }
     for (kind, id) in &em.exits {
-        sites.push((*id, Site { kind: *kind, patch: 0, mode, orig: None }));
+        let mut kind = *kind;
+        if let SiteKind::MemWatch { ins, tail, cont, .. } = &mut kind {
+            let pc = ins.ip();
+            *tail = if counted { guest_pcs.iter().filter(|&&g| g >= pc).count() } else { 0 };
+            *cont = guest_pcs.iter().filter(|&&g| g > pc).count();
+        }
+        if let SiteKind::BlockHook { size, insns, body, .. } = &mut kind {
+            *size = em.source_end.saturating_sub(block_pc) as u32;
+            *insns = guest_pcs.len() as u32;
+            *body = res.label_ip(&em.block_body.expect("block hook body")).unwrap() - host_ip;
+        }
+        sites.push((*id, Site { kind, patch: 0, mode, orig: None }));
     }
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
@@ -1420,4 +1843,172 @@ pub fn ibl_miss_stub(ctx: u64, exit_stub: u64, mode: Mode) -> CodeAssembler {
     }
     Em::emit_exit(&mut a, mode, ctx, exit_stub, reason::IBL_MISS);
     a
+}
+
+#[cfg(test)]
+mod mem_class_tests {
+    use super::*;
+    use iced_x86::OpCodeOperandKind as K;
+
+    /// An instruction of `code` with every memory operand present (base RAX, VSIB index register
+    /// of the right width).
+    fn sample(code: Code) -> Instruction {
+        let info = code.op_code();
+        let mut ins = Instruction::default();
+        ins.set_code(code);
+        for i in 0..info.op_count() {
+            let kind = info.op_kind(i);
+            let vsib = match kind {
+                K::mem_vsib32x | K::mem_vsib64x => Some(Register::XMM1),
+                K::mem_vsib32y | K::mem_vsib64y => Some(Register::YMM1),
+                K::mem_vsib32z | K::mem_vsib64z => Some(Register::ZMM1),
+                _ => None,
+            };
+            // Implicit string and table operands.
+            let implicit = match kind {
+                K::seg_rSI => Some(OpKind::MemorySegRSI),
+                K::es_rDI => Some(OpKind::MemoryESRDI),
+                K::seg_rDI => Some(OpKind::MemorySegRDI),
+                _ => None,
+            };
+            if let Some(k) = implicit {
+                ins.set_op_kind(i, k);
+                continue;
+            }
+            if kind == K::seg_rBX_al {
+                ins.set_op_kind(i, OpKind::Memory);
+                ins.set_memory_base(Register::RBX);
+                ins.set_memory_index(Register::AL);
+                continue;
+            }
+            if matches!(kind, K::mem | K::mem_offs | K::mem_mpx | K::mem_mib | K::sibmem) || vsib.is_some() {
+                ins.set_op_kind(i, OpKind::Memory);
+                ins.set_memory_base(Register::RAX);
+                if let Some(index) = vsib {
+                    ins.set_memory_index(index);
+                    ins.set_memory_index_scale(1);
+                }
+            }
+        }
+        ins
+    }
+
+    /// Every iced instruction: one with a data access is never `MemClass::None`, one without is
+    /// (explicit memory operands that access nothing are listed), and `Guarded` instructions are
+    /// exactly those whose every access an inline check covers.
+    #[test]
+    fn every_iced_code_is_classified() {
+        let mut counts = [0usize; 3];
+        let mut no_access = Vec::new();
+        for code in Code::values() {
+            let info = code.op_code();
+            // MVEX (Knights Corner) isn't decoded by the translator.
+            if code == Code::INVALID
+                || !info.is_instruction()
+                || !(info.mode64() || info.mode32())
+                || info.encoding() == iced_x86::EncodingKind::MVEX
+            {
+                continue;
+            }
+            let ins = sample(code);
+            let accesses = data_accesses(&ins);
+            // Accesses of a size iced can't tell need their own footprint (the XSAVE family) or
+            // a documented exclusion.
+            if accesses.iter().any(|m| m.memory_size().size() == 0) {
+                use Mnemonic::*;
+                let xsave = matches!(
+                    ins.mnemonic(),
+                    Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64 | Xsaves | Xsaves64 | Xrstor | Xrstor64 | Xrstors | Xrstors64
+                );
+                assert!(xsave || mem_watch_exclusion(&ins).is_some(), "{code:?}: an access of unknown size");
+            }
+            let class = mem_class(&ins);
+            counts[class as usize] += 1;
+            let explicit = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory);
+            let implicit_operand = (0..ins.op_count()).any(|i| matches!(ins.op_kind(i), OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::MemorySegRDI));
+            assert!(!implicit_operand || !accesses.is_empty(), "{code:?}: an implicit memory operand without an access");
+            assert_eq!(class == MemClass::None, accesses.is_empty(), "{code:?}");
+            if explicit && accesses.is_empty() {
+                no_access.push(ins.mnemonic());
+            }
+            if class == MemClass::Guarded {
+                // The guard checks each access iced reports, at its full size.
+                let guarded = guard_accesses(&ins).expect("guarded");
+                assert_eq!(guarded.len(), accesses.len(), "{code:?}");
+                for (g, m) in guarded.iter().zip(&accesses) {
+                    assert_eq!(g.size as usize, m.memory_size().size(), "{code:?}");
+                    if let Some(ea) = g.ea {
+                        // Translated with the guest's address registers (samples of 32-bit-only
+                        // codes use 64-bit ones).
+                        let wide = ea.base.is_gpr64() || ea.index.is_gpr64();
+                        let (bitness, lea, dst) = if wide { (64, Code::Lea_r64_m, Register::RCX) } else { (32, Code::Lea_r32_m, Register::ECX) };
+                        let mut encoder = iced_x86::Encoder::new(bitness);
+                        assert!(encoder.encode(&Instruction::with2(lea, dst, ea).unwrap(), 0x1000).is_ok(), "{code:?}: the guard's LEA {ea:?}");
+                    }
+                    assert!(m.index() == Register::None || m.index().is_gpr32() || m.index().is_gpr64(), "{code:?}");
+                }
+                assert!(!ins.is_vsib() && !is_far(&ins) && !is_fpu_env_save(&ins), "{code:?}");
+            }
+            // REP strings (their span), ENTER (its frame copies), gathers and scatters, and what
+            // the dispatcher emulates always exit to the dispatcher.
+            let rep_string = ins.is_string_instruction() && (ins.has_rep_prefix() || ins.has_repne_prefix());
+            if !accesses.is_empty() && (rep_string || ins.mnemonic() == Mnemonic::Enter || ins.is_vsib() || is_far(&ins)) {
+                assert_eq!(class, MemClass::Exit, "{code:?}");
+            }
+        }
+        no_access.sort_by_key(|m| *m as u32);
+        no_access.dedup();
+        // Explicit memory operands without a data access: address computation, hints and cache
+        // maintenance only. Anything new here needs a decision.
+        use Mnemonic::*;
+        let allowed = [
+            // Address computation.
+            Lea, Bndmk,
+            // Hints and cache maintenance (no architectural data access).
+            Nop, Prefetch, Prefetchw, Prefetchwt1, Prefetchnta, Prefetcht0, Prefetcht1, Prefetcht2, Prefetchit0, Prefetchit1,
+            Clflush, Clflushopt, Clwb, Cldemote, Vgatherpf0dpd, Vgatherpf0dps, Vgatherpf0qpd, Vgatherpf0qps, Vgatherpf1dpd,
+            Vgatherpf1dps, Vgatherpf1qpd, Vgatherpf1qps, Vscatterpf0dpd, Vscatterpf0dps, Vscatterpf0qpd, Vscatterpf0qps,
+            Vscatterpf1dpd, Vscatterpf1dps, Vscatterpf1qpd, Vscatterpf1qps, Clevict0, Clevict1, Vprefetch0, Vprefetch1, Vprefetch2,
+            Vprefetche0, Vprefetche1, Vprefetche2, Vprefetchenta, Vprefetchnta,
+            // Privileged: faults in user mode.
+            Invlpg,
+            // MPX bound-table accesses: NOPs while MPX is disabled (Windows never enables it).
+            Bndldx, Bndstx,
+        ];
+        let unexpected: Vec<_> = no_access.iter().filter(|m| !allowed.contains(m)).collect();
+        assert!(unexpected.is_empty(), "explicit memory operands iced reports no access for: {unexpected:?}");
+        assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
+    }
+
+    /// Every opmask-capable instruction with a memory operand is classified for memory watches
+    /// (`masked_mem`, which the planner uses). The excluded set is pinned: an iced update that adds
+    /// one fails here until it is classified.
+    #[test]
+    fn every_masked_memory_code_is_classified() {
+        let mut excluded = Vec::new();
+        let mut supported = 0;
+        for code in Code::values() {
+            let info = code.op_code();
+            if code == Code::INVALID || !info.is_instruction() || info.encoding() == iced_x86::EncodingKind::MVEX || !info.can_use_op_mask_register() {
+                continue;
+            }
+            let memory = (0..info.op_count()).any(|i| format!("{:?}", info.op_kind(i)).contains("mem"));
+            if !memory {
+                continue;
+            }
+            match masked_mem(code) {
+                MaskedMem::Excluded => excluded.push(code.mnemonic()),
+                _ => supported += 1,
+            }
+        }
+        assert!(supported > 0);
+        excluded.sort_by_key(|m| *m as u32);
+        excluded.dedup();
+        let names: Vec<String> = excluded.iter().map(|m| format!("{m:?}")).collect();
+        let digest = names.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, n| n.bytes().fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)));
+        assert_eq!((names.len(), digest), (EXCLUDED_MASKED, EXCLUDED_MASKED_DIGEST), "excluded: {names:?}");
+    }
+
+    const EXCLUDED_MASKED: usize = 499;
+    const EXCLUDED_MASKED_DIGEST: u64 = 0xd205_2481_1b5b_c165;
 }
