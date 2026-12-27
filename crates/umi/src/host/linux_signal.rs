@@ -200,6 +200,7 @@ unsafe extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *
     // exit tail saves it. Return in 64-bit mode, whatever mode the guest ran in.
     g[REG_RSP as usize] = ctx.host_rsp as i64;
     g[libc::REG_RIP as usize] = ctx.exit_from_handler as i64;
+    g[libc::REG_EFL as usize] &= !(0x40000_i64 | 0x400_i64);
     let csgsfs = g[libc::REG_CSGSFS as usize] as u64;
     g[libc::REG_CSGSFS as usize] = ((csgsfs & !0xFFFF) | 0x33) as i64;
 }

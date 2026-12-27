@@ -11,8 +11,10 @@ pub const SPILL_RCX: usize = 1;
 pub const SPILL_RDX: usize = 2;
 /// Scratch register of a segment-override rewrite (which register is recorded in `Meta::seg`).
 pub const SPILL_SEG: usize = 4;
-/// Guest flags (LAHF/SETO image) saved by a memory-watch guard.
+/// Guest flags (LAHF/SETO image) saved by a memory-watch guard or edge-coverage prologue.
 pub const SPILL_FLAGS: usize = 5;
+/// Extra temporary scratch slot (used by 32-bit address-size segment rewrites).
+pub const SPILL_TMP: usize = 6;
 
 /// Entries of the watched-page table (a power of two).
 pub const WATCH_PAGES: usize = 4096;
@@ -25,6 +27,8 @@ pub const WATCH_COLLISION: u64 = u64::MAX - 1;
 pub const XSAVE_CAPACITY: usize = 16384;
 pub const MAX_CACHE_REGIONS: usize = 8;
 pub const COVERAGE_SLAB_SIZE: usize = 1 << 20;
+/// Size of the fixed AFL-style edge-coverage map (128 KiB).
+pub const EDGE_MAP_SIZE: usize = 1 << 17;
 
 #[repr(C, align(64))]
 pub struct Context {
@@ -62,6 +66,8 @@ pub struct Context {
     pub stop: u64,
     /// Instruction budget left in the current chunk (low dword, signed; counted blocks only).
     pub remaining: u64,
+    /// Previous hashed block location (shifted right by 1) for inline edge coverage.
+    pub prev_loc: u64,
     pub xsave: Xsave,
     /// Nonzero: every data access may hit a memory watch (the watched ranges are too large for
     /// `watch_pages`).
@@ -99,6 +105,7 @@ pub const OFF_SPILL: u64 = offset_of!(Context, spill) as u64;
 pub const OFF_EXIT_PTR: u64 = offset_of!(Context, exit_ptr) as u64;
 pub const OFF_STOP: u64 = offset_of!(Context, stop) as u64;
 pub const OFF_REMAINING: u64 = offset_of!(Context, remaining) as u64;
+pub const OFF_PREV_LOC: u64 = offset_of!(Context, prev_loc) as u64;
 pub const OFF_XSAVE: u64 = offset_of!(Context, xsave) as u64;
 pub const OFF_FX_SCRATCH: u64 = offset_of!(Context, fx_scratch) as u64;
 pub const OFF_WATCH_ALL: u64 = offset_of!(Context, watch_all) as u64;

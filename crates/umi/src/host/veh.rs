@@ -68,6 +68,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // the exit tail saves it.
     cr.Rsp = ctx.host_rsp;
     cr.Rip = ctx.exit_from_handler;
+    cr.EFlags &= !(0x40000_u32 | 0x400_u32);
     cr.SegCs = 0x33;
     EXCEPTION_CONTINUE_EXECUTION
 }

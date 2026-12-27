@@ -195,3 +195,76 @@ fn pop_to_gs_rsp_uses_the_incremented_rsp() {
     assert_eq!(get(&g, 0x100), 0x4242);
     assert_eq!(g.cpu.state().gpr[reg::RSP], sp0);
 }
+
+#[test]
+fn x64_gs_with_32bit_address_size_override() {
+    // Regression test for `apphelp.dll` / Win64 TEB reads using 0x65 0x67:
+    //   65 67 48 8b 00          mov rax, qword ptr gs:[eax]
+    //   65 67 48 8b 54 8b 10    mov rdx, qword ptr gs:[ebx + ecx*4 + 0x10]
+    //   65 67 48 89 45 20       mov qword ptr gs:[ebp + 0x20], rax
+    //   0f 05                   syscall
+    let engine = Engine::new().expect("engine");
+    let (code, teb, stack) = (0x02E0_0000u64, 0x02E1_0000u64, 0x02E2_0000u64);
+    engine.map(code, 0x1_0000, Prot::RX).unwrap();
+    engine.map(teb, 0x1_0000, Prot::RW).unwrap();
+    engine.map(stack, 0x1_0000, Prot::RW).unwrap();
+    let bytes: &[u8] = &[
+        0x65, 0x67, 0x48, 0x8B, 0x00, // mov rax, qword ptr gs:[eax]
+        0x65, 0x67, 0x48, 0x8B, 0x54, 0x8B, 0x10, // mov rdx, qword ptr gs:[ebx + ecx*4 + 0x10]
+        0x65, 0x67, 0x48, 0x89, 0x45, 0x20, // mov qword ptr gs:[ebp + 0x20], rax
+        0x0F, 0x05, // syscall
+    ];
+    engine.write(code, bytes).unwrap();
+    engine.write(teb + 0x30, &0x1122_3344_5566_7788u64.to_le_bytes()).unwrap();
+    engine.write(teb + 0x118, &0xAABB_CCDD_EEFF_0011u64.to_le_bytes()).unwrap();
+
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    cpu.state_mut().rip = code;
+    cpu.state_mut().gpr[reg::RSP] = stack + 0xFF00;
+    cpu.state_mut().gs_base = teb;
+    // Upper 32 bits must be ignored by 0x67 32-bit addressing.
+    cpu.state_mut().gpr[reg::RAX] = 0xDEAD_BEEF_0000_0030;
+    cpu.state_mut().gpr[reg::RBX] = 0xCAFE_BABE_0000_0100;
+    cpu.state_mut().gpr[reg::RCX] = 0x1234_5678_0000_0002;
+    cpu.state_mut().gpr[reg::RBP] = 0xFFFF_FFFF_0000_0200;
+    cpu.state_mut().gpr[reg::R8] = 0x5A5A_5A5A_5A5A_5A5A;
+
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RAX], 0x1122_3344_5566_7788);
+    assert_eq!(cpu.state().gpr[reg::RDX], 0xAABB_CCDD_EEFF_0011);
+    assert_eq!(cpu.state().gpr[reg::R8], 0x5A5A_5A5A_5A5A_5A5A);
+    let mut stored = [0u8; 8];
+    engine.read(teb + 0x220, &mut stored).unwrap();
+    assert_eq!(u64::from_le_bytes(stored), 0x1122_3344_5566_7788);
+}
+
+#[test]
+fn x64_gs_32bit_address_override_fault_recovers_all_gprs() {
+    let engine = Engine::new().expect("engine");
+    let (code, stack) = (0x02E5_0000u64, 0x02E6_0000u64);
+    engine.map(code, 0x1_0000, Prot::RX).unwrap();
+    engine.map(stack, 0x1_0000, Prot::RW).unwrap();
+    // mov rax, qword ptr gs:[eax] ; syscall
+    engine.write(code, &[0x65, 0x67, 0x48, 0x8B, 0x00, 0x0F, 0x05]).unwrap();
+
+    let mut cpu = Vcpu::new(&engine).unwrap();
+    let unmapped = 0x02E8_0000u64;
+    cpu.state_mut().rip = code;
+    cpu.state_mut().gpr[reg::RSP] = stack + 0xFF00;
+    cpu.state_mut().gs_base = unmapped - 0x30;
+    cpu.state_mut().gpr[reg::RAX] = 0xDEAD_BEEF_0000_0030;
+    cpu.state_mut().gpr[reg::RCX] = 0x1111_2222_3333_4444;
+    let before = *cpu.state();
+
+    match cpu.run() {
+        Exit::Fault { pc, fault: Fault::Access { addr, access: Access::Read } } => {
+            assert_eq!(pc, code);
+            assert_eq!(addr, unmapped);
+        }
+        e => panic!("{e:?}"),
+    }
+    let after = *cpu.state();
+    for r in 0..16 {
+        assert_eq!(after.gpr[r], before.gpr[r], "gpr {r} must be restored on fault");
+    }
+}

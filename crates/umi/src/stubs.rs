@@ -145,6 +145,11 @@ pub fn build(ctx: u64, xsaveopt: bool, emit: Emit) -> Stubs {
     a.set_label(&mut efh).unwrap();
     a.mov(rsp, c(OFF_HOST_RSP)).unwrap();
     a.set_label(&mut tail).unwrap();
+    // Clear guest-controlled host-affecting flags (AC bit 18, DF bit 10) before touching host
+    // stack/XSAVE state or returning into Rust/C++ host code.
+    a.pushfq().unwrap();
+    a.and(qword_ptr(rsp), !(0x40000_i32 | 0x400_i32)).unwrap();
+    a.popfq().unwrap();
     a.mov(eax, dword_ptr(ctx + OFF_XSAVE_MASK)).unwrap();
     a.mov(edx, dword_ptr(ctx + OFF_XSAVE_MASK + 4)).unwrap();
     if xsaveopt {
