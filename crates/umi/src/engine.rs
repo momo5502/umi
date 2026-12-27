@@ -1784,6 +1784,7 @@ impl Vcpu {
     }
 
     /// Run until the guest needs the embedder.
+    /// On Windows, guest alignment checking (RFLAGS.AC) returns `Exit::Unsupported`.
     pub fn run(&mut self) -> Exit {
         let shared = self.shared.clone();
         let _thread = ThreadRegistration::new(&shared);
@@ -1882,6 +1883,11 @@ impl Vcpu {
             let resuming = self.block_resume.is_some_and(|r| !r.rebudget && (r.pc, r.mode) == (rip, cur_mode));
             if !resuming && self.budget == Some(0) && self.chunk() <= 0 {
                 return Exit::BudgetExhausted;
+            }
+            // Windows' exception dispatcher can fault on AC before VEH receives control.
+            #[cfg(windows)]
+            if self.state().rflags & (1 << 18) != 0 {
+                return Exit::Unsupported { pc: rip, reason: "alignment checking is unsupported on Windows" };
             }
             // Selector reads are translation-time constants: retranslate when they change. CS
             // follows from the mode, which translations are keyed by.

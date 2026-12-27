@@ -11,16 +11,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: cargo build --workspace --release --locked
-      - name: Native fault diagnostics
-        run: |
-          $artifacts = @(cargo test -p umi --test review_host_flags --test m7_mapping --release --locked --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable })
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mapping = $artifacts | Where-Object { $_.target.name -eq 'm7_mapping' }
-          python .github/trace_native_fault.py $mapping.executable neighbours_in_one_granule_keep_their_own_protection
-          $mappingExit = $LASTEXITCODE
-          $flags = $artifacts | Where-Object { $_.target.name -eq 'review_host_flags' }
-          python .github/trace_native_fault.py $flags.executable
-          if ($mappingExit -ne 0) { exit $mappingExit }
       - name: Tests
         run: cargo test --workspace --release --locked
       - name: Clippy

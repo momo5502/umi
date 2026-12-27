@@ -2,16 +2,16 @@
 
 use iced_x86::code_asm::*;
 use std::process::{Command, Stdio};
-use umi::{reg, Engine, Exit, Fault, Prot, Vcpu};
+use std::sync::Arc;
+use umi::{reg, Engine, Exit, Fault, Mode, Prot, Vcpu};
 
 const AC: u64 = 1 << 18;
 const DF: u64 = 1 << 10;
 const CHILD_ENV: &str = "UMI_REVIEW_HOST_FLAGS_CHILD";
+const NATIVE_FLAGS: &[u64] = if cfg!(windows) { &[DF] } else { &[AC, DF, AC | DF] };
 
 fn isolated(name: &str, run: impl FnOnce()) {
     if std::env::var(CHILD_ENV).as_deref() == Ok(name) {
-        #[cfg(windows)]
-        crash_diagnostics::install();
         run();
         return;
     }
@@ -26,22 +26,37 @@ fn isolated(name: &str, run: impl FnOnce()) {
     assert!(status.success(), "guest flag cleanup child failed: {status}");
 }
 
-fn check_exit(base: u64, flags: u64, fault: bool) {
+fn guest(base: u64, mode: Mode, emit: impl FnOnce(&mut CodeAssembler)) -> (Arc<Engine>, Vcpu) {
     let engine = Engine::new().unwrap();
     engine.map(base, 0x1000, Prot::RX).unwrap();
     engine.map(base + 0x1_0000, 0x1_0000, Prot::RW).unwrap();
-    let mut a = CodeAssembler::new(64).unwrap();
-    if fault {
-        a.div(ecx).unwrap();
-    }
-    a.syscall().unwrap();
+    let mut a = CodeAssembler::new(mode.bitness()).unwrap();
+    emit(&mut a);
     engine.write(base, &a.assemble(base).unwrap()).unwrap();
     let mut cpu = Vcpu::new(&engine).unwrap();
+    cpu.set_mode(mode);
     cpu.state_mut().rip = base;
     cpu.state_mut().gpr[reg::RSP] = base + 0x1_ff00;
-    cpu.state_mut().rflags = 0x202 | flags;
-    eprintln!("checking guest flags={flags:#x}, fault={fault}");
+    (engine, cpu)
+}
 
+#[cfg(windows)]
+fn syscall(a: &mut CodeAssembler, mode: Mode) {
+    if mode == Mode::X64 {
+        a.syscall().unwrap();
+    } else {
+        a.sysenter().unwrap();
+    }
+}
+
+fn check_exit(base: u64, flags: u64, fault: bool) {
+    let (_engine, mut cpu) = guest(base, Mode::X64, |a| {
+        if fault {
+            a.div(ecx).unwrap();
+        }
+        a.syscall().unwrap();
+    });
+    cpu.state_mut().rflags = 0x202 | flags;
     let exit = cpu.run();
     let host_flags: u64;
     unsafe {
@@ -66,67 +81,82 @@ fn check_exit(base: u64, flags: u64, fault: bool) {
 }
 
 #[test]
-fn normal_exit_clears_host_ac_and_df_without_changing_guest_flags() {
-    isolated("normal_exit_clears_host_ac_and_df_without_changing_guest_flags", || {
-        for (i, flags) in [AC, DF, AC | DF].into_iter().enumerate() {
+fn normal_exit_preserves_guest_flags_and_clears_host_flags() {
+    isolated("normal_exit_preserves_guest_flags_and_clears_host_flags", || {
+        for (i, &flags) in NATIVE_FLAGS.iter().enumerate() {
             check_exit(0x2600_0000 + i as u64 * 0x10_0000, flags, false);
         }
     });
 }
 
 #[test]
-fn fault_exit_clears_host_ac_and_df_without_changing_guest_flags() {
-    isolated("fault_exit_clears_host_ac_and_df_without_changing_guest_flags", || {
-        for (i, flags) in [AC, DF, AC | DF].into_iter().enumerate() {
+fn fault_exit_preserves_guest_flags_and_clears_host_flags() {
+    isolated("fault_exit_preserves_guest_flags_and_clears_host_flags", || {
+        for (i, &flags) in NATIVE_FLAGS.iter().enumerate() {
             check_exit(0x2700_0000 + i as u64 * 0x10_0000, flags, true);
         }
     });
 }
 
 #[cfg(windows)]
-mod crash_diagnostics {
-    use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+#[test]
+fn windows_ac_entry_is_unsupported_without_retiring_guest_code() {
+    isolated("windows_ac_entry_is_unsupported_without_retiring_guest_code", || {
+        for mode in [Mode::X86, Mode::X64] {
+            for flags in [AC, AC | DF] {
+                let base = 0x2800_0000;
+                let (_engine, mut cpu) = guest(base, mode, |a| {
+                    a.mov(eax, 7).unwrap();
+                    syscall(a, mode);
+                });
+                cpu.state_mut().rflags = 0x202 | flags;
+                cpu.state_mut().gpr[reg::RAX] = 0x1234;
+                cpu.set_budget(Some(0));
+                assert_eq!(cpu.run(), Exit::BudgetExhausted);
+                cpu.set_budget(Some(2));
+                assert!(matches!(cpu.run(), Exit::Unsupported { pc, .. } if pc == base));
+                assert_eq!(cpu.state().rip, base);
+                assert_eq!(cpu.state().gpr[reg::RAX], 0x1234);
+                assert_eq!(cpu.state().rflags & (AC | DF), flags);
+                assert_eq!(cpu.budget_left(), Some(2));
+                cpu.state_mut().rflags &= !AC;
+                assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+                assert_eq!(cpu.state().gpr[reg::RAX], 7);
+                assert_eq!(cpu.budget_left(), Some(0));
+            }
+        }
+    });
+}
 
-    pub fn install() {
-        unsafe { SetUnhandledExceptionFilter(Some(entry)); }
-    }
-
-    #[unsafe(naked)]
-    unsafe extern "system" fn entry(_info: *const EXCEPTION_POINTERS) -> i32 {
-        core::arch::naked_asm!(
-            "pushfq",
-            "and qword ptr [rsp], {mask}",
-            "popfq",
-            "jmp {body}",
-            mask = const !((super::AC | super::DF) as i32),
-            body = sym report,
-        );
-    }
-
-    unsafe extern "system" fn report(info: *const EXCEPTION_POINTERS) -> i32 {
-        let context = &*(*info).ContextRecord;
-        let exception = &*(*info).ExceptionRecord;
-        let mut region: MEMORY_BASIC_INFORMATION = core::mem::zeroed();
-        VirtualQuery(context.Rip as *const _, &mut region, core::mem::size_of_val(&region));
-        let mut name = [0u16; 512];
-        let length = GetModuleFileNameW(region.AllocationBase, name.as_mut_ptr(), name.len() as u32);
-        eprintln!(
-            "unhandled code={:#x} rip={:#x} rsp={:#x} flags={:#x} module={} base={:#x} offset={:#x} parameters={:x?}",
-            exception.ExceptionCode as u32, context.Rip, context.Rsp, context.EFlags,
-            String::from_utf16_lossy(&name[..length as usize]), region.AllocationBase as usize,
-            context.Rip.wrapping_sub(region.AllocationBase as u64),
-            &exception.ExceptionInformation[..exception.NumberParameters.min(15) as usize],
-        );
-        let mut instructions = [0u8; 32];
-        let mut copied = 0;
-        ReadProcessMemory(GetCurrentProcess(), context.Rip as *const _, instructions.as_mut_ptr().cast(), instructions.len(), &mut copied);
-        eprintln!("instructions={:02x?}", &instructions[..copied]);
-        let mut stack = [0u64; 32];
-        ReadProcessMemory(GetCurrentProcess(), context.Rsp as *const _, stack.as_mut_ptr().cast(), core::mem::size_of_val(&stack), &mut copied);
-        eprintln!("stack={:x?}", &stack[..copied / 8]);
-        0
-    }
+#[cfg(windows)]
+#[test]
+fn windows_guest_popf_enabling_ac_stops_before_the_next_instruction() {
+    isolated("windows_guest_popf_enabling_ac_stops_before_the_next_instruction", || {
+        for mode in [Mode::X86, Mode::X64] {
+            let base = 0x2900_0000;
+            let (_engine, mut cpu) = guest(base, mode, |a| {
+                a.push((0x202 | AC) as i32).unwrap();
+                if mode == Mode::X64 {
+                    a.popfq().unwrap();
+                } else {
+                    a.popfd().unwrap();
+                }
+                a.mov(eax, 7).unwrap();
+                syscall(a, mode);
+            });
+            let original_stack = cpu.state().gpr[reg::RSP];
+            cpu.state_mut().gpr[reg::RAX] = 0x1234;
+            cpu.set_budget(Some(5));
+            assert!(matches!(cpu.run(), Exit::Unsupported { pc, .. } if pc == base + 6));
+            assert_eq!(cpu.state().rip, base + 6);
+            assert_eq!(cpu.state().gpr[reg::RAX], 0x1234);
+            assert_eq!(cpu.state().gpr[reg::RSP], original_stack);
+            assert_ne!(cpu.state().rflags & AC, 0);
+            assert_eq!(cpu.budget_left(), Some(3));
+            cpu.state_mut().rflags &= !AC;
+            assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+            assert_eq!(cpu.state().gpr[reg::RAX], 7);
+            assert_eq!(cpu.budget_left(), Some(1));
+        }
+    });
 }
