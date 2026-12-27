@@ -52,6 +52,89 @@ fn two_blocks(base: u64) -> Guest {
 }
 
 #[test]
+fn coverage_rearms_hot_blocks_and_preserves_guest_state() {
+    let mut g = guest(0x0FBE_0000, Mode::X64, |a| {
+        let first = label(a);
+        a.mov(ecx, 5).unwrap();
+        let loop_pc = label(a);
+        a.sub(ecx, 1).unwrap();
+        a.jne(loop_pc).unwrap();
+        let end = label(a);
+        a.syscall().unwrap();
+        vec![first, loop_pc, end]
+    });
+    let [first, loop_pc, end] = g.at[..] else { unreachable!() };
+    g.cpu.set_coverage_ranges(&[(first, end + 2)]);
+    for _ in 0..2 {
+        g.cpu.state_mut().rip = first;
+        g.cpu.state_mut().rflags = 0x246;
+        assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+        assert_eq!(g.cpu.state().rflags, 0x246);
+        assert_eq!(g.cpu.take_coverage_hits(), vec![first, loop_pc, end]);
+        assert!(g.cpu.take_coverage_hits().is_empty());
+    }
+}
+
+#[test]
+fn coverage_survives_flush_and_dynamic_range_changes() {
+    let mut g = two_blocks(0x0FC0_0000);
+    let [first, next, _] = g.at[..] else { unreachable!() };
+    g.cpu.set_coverage_ranges(&[(first, next)]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.take_coverage_hits(), vec![first]);
+    g.cpu.flush();
+    g.cpu.state_mut().rip = first;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.take_coverage_hits(), vec![first]);
+    g.cpu.set_coverage_ranges(&[(next, next + 16)]);
+    g.cpu.state_mut().rip = first;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.take_coverage_hits(), vec![next]);
+}
+
+#[test]
+fn coverage_tracks_retranslated_blocks_and_redirected_hooks() {
+    let mut g = two_blocks(0x0FC2_0000);
+    let [first, next, _] = g.at[..] else { unreachable!() };
+    g.cpu.set_coverage_ranges(&[(first, next + 16)]);
+    g.cpu.set_block_hook(true);
+    assert!(matches!(g.cpu.run(), Exit::Block { pc, .. } if pc == first));
+    g.cpu.state_mut().rip = next;
+    assert!(matches!(g.cpu.run(), Exit::Block { pc, .. } if pc == next));
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.take_coverage_hits(), vec![next]);
+    g.cpu.set_block_hook(false);
+    g._engine.write(first, &[0xB8, 0x07, 0, 0, 0]).unwrap();
+    g.cpu.state_mut().rip = first;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 9);
+    assert_eq!(g.cpu.take_coverage_hits(), vec![first, next]);
+    assert_eq!(g.cpu.coverage_slot_count(), 2);
+    g.cpu.flush();
+    g.cpu.state_mut().rip = first;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.take_coverage_hits(), vec![first, next]);
+    assert_eq!(g.cpu.coverage_slot_count(), 2);
+}
+
+#[test]
+fn x86_coverage_writes_a_low_slot_without_changing_guest_state() {
+    let mut g = guest(0x0FC4_0000, Mode::X86, |a| {
+        let first = label(a);
+        a.mov(eax, 7).unwrap();
+        a.sysenter().unwrap();
+        vec![first]
+    });
+    let first = g.at[0];
+    g.cpu.set_coverage_ranges(&[(first, first + 16)]);
+    g.cpu.state_mut().rflags = 0x246;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 7);
+    assert_eq!(g.cpu.state().rflags, 0x246);
+    assert_eq!(g.cpu.take_coverage_hits(), vec![first]);
+}
+
+#[test]
 fn every_executed_block_is_reported_once_with_its_extent() {
     let mut g = two_blocks(0x0F80_0000);
     let [first, next, end] = g.at[..] else { unreachable!() };

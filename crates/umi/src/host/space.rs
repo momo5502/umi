@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Memory::*;
 
 const PAGE: u64 = 0x1000;
 const GRANULE: u64 = 0x1_0000;
+const MEM_WRITE_WATCH: u32 = 0x0020_0000;
 
 struct Reservation {
     size: u64,
@@ -64,7 +65,7 @@ impl Space {
                 }
             }
             let gap_end = self.res.range(p..).next().map_or(hi, |(&b, _)| b.min(hi));
-            let got = unsafe { VirtualAlloc(p as *const _, (gap_end - p) as usize, MEM_RESERVE, PAGE_NOACCESS) };
+            let got = unsafe { VirtualAlloc(p as *const _, (gap_end - p) as usize, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) };
             if got as u64 != p {
                 let err = last_error();
                 if !got.is_null() {

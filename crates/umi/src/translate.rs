@@ -129,6 +129,7 @@ pub struct Env<'a> {
     /// Index the next new site will get.
     pub first_site: usize,
     pub policy: &'a Policy,
+    pub coverage_slot: Option<u64>,
     /// Translate the block at this PC without its execution hook (the hook already fired).
     pub skip_hook_at: Option<u64>,
     /// Translate the block without its basic-block hook (the hook already fired).
@@ -160,6 +161,7 @@ pub struct Policy {
     pub hooks: Vec<(u64, u64)>,
     /// Exit with `Exit::Block` at the entry of every block.
     pub block_hook: bool,
+    pub coverage_ranges: Vec<(u64, u64)>,
     /// Check data accesses against the vCPU's watched pages (see `MemClass`).
     pub mem_watch: bool,
     /// Instructions that exit instead of executing natively.
@@ -1426,6 +1428,9 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     // After the entry checks: a block that doesn't run (stop, budget, changed source) isn't reported.
     if policy.block_hook && !env.skip_block_hook {
         em.block_hook(pc);
+    }
+    if let Some(slot) = env.coverage_slot {
+        em.op(pc, 0, |a| a.mov(byte_ptr(slot), 1).unwrap());
     }
     let mut ip = pc;
     let mut count = 0;
