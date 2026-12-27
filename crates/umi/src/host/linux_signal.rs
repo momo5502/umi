@@ -133,7 +133,20 @@ unsafe fn is_privileged(pc: u64) -> bool {
     }
 }
 
-unsafe extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+// Signal entry can retain guest AC; clear live flags before any Rust prologue or handler code.
+#[unsafe(naked)]
+unsafe extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, _uc: *mut libc::c_void) {
+    core::arch::naked_asm!(
+        "pushfq",
+        "and qword ptr [rsp], {mask}",
+        "popfq",
+        "jmp {body}",
+        mask = const !(0x40000_i32 | 0x400_i32),
+        body = sym handle_exception,
+    );
+}
+
+unsafe extern "C" fn handle_exception(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     let ctx = CURRENT.with(|c| c.get());
     let uc = uc as *mut libc::ucontext_t;
     // SAFETY: the kernel's frame for this signal.
@@ -200,6 +213,7 @@ unsafe extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *
     // exit tail saves it. Return in 64-bit mode, whatever mode the guest ran in.
     g[REG_RSP as usize] = ctx.host_rsp as i64;
     g[libc::REG_RIP as usize] = ctx.exit_from_handler as i64;
+    g[libc::REG_EFL as usize] &= !(0x40000_i64 | 0x400_i64);
     let csgsfs = g[libc::REG_CSGSFS as usize] as u64;
     g[libc::REG_CSGSFS as usize] = ((csgsfs & !0xFFFF) | 0x33) as i64;
 }

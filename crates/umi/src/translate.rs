@@ -10,7 +10,7 @@
 //!   data:   guest return addresses pushed by translated calls
 
 use crate::context::*;
-use crate::state::{Access, Exit, Fault, Mode, TrapInsn};
+use crate::state::{Access, CoverageMode, Exit, Fault, Mode, TrapInsn};
 use iced_x86::code_asm::*;
 use iced_x86::{
     BlockEncoderOptions, Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemoryOperand, MemorySize, Mnemonic,
@@ -116,6 +116,14 @@ impl Block {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum CoverageTarget {
+    /// Record a covered block entry by storing 1 into a per-block byte slot.
+    BlockSlot(u64),
+    /// Record an AFL-style edge transition into a fixed `EDGE_MAP_SIZE` map at `map_base`.
+    Edge { map_base: u64, cur_loc: u32 },
+}
+
 /// Everything the translator needs from its vCPU.
 pub struct Env<'a> {
     pub ctx: u64,
@@ -129,7 +137,7 @@ pub struct Env<'a> {
     /// Index the next new site will get.
     pub first_site: usize,
     pub policy: &'a Policy,
-    pub coverage_slot: Option<u64>,
+    pub coverage: Option<CoverageTarget>,
     /// Translate the block at this PC without its execution hook (the hook already fired).
     pub skip_hook_at: Option<u64>,
     /// Translate the block without its basic-block hook (the hook already fired).
@@ -161,6 +169,7 @@ pub struct Policy {
     pub hooks: Vec<(u64, u64)>,
     /// Exit with `Exit::Block` at the entry of every block.
     pub block_hook: bool,
+    pub coverage_mode: CoverageMode,
     pub coverage_ranges: Vec<(u64, u64)>,
     /// Check data accesses against the vCPU's watched pages (see `MemClass`).
     pub mem_watch: bool,
@@ -605,16 +614,26 @@ impl<'a> Em<'a> {
                 }
                 // lea cx, [offset] ; mov ax, [ctx.seg_base] ; lea cx, [cx + ax] ; mov cx, [cx]
                 // RAX/RCX are spilled already.
+                let addr_size = if ins.memory_base() != Register::None {
+                    ins.memory_base().size()
+                } else if ins.memory_index() != Register::None {
+                    ins.memory_index().size()
+                } else {
+                    self.mode.bitness() as usize / 8
+                };
+                let lea32 = !self.x64() || addr_size == 4;
+                let lea_code = if lea32 { Code::Lea_r32_m } else { Code::Lea_r64_m };
+                let lea_dst = if lea32 { Register::ECX } else { Register::RCX };
                 let m = MemoryOperand::new(
                     ins.memory_base(),
                     ins.memory_index(),
                     ins.memory_index_scale(),
                     ins.memory_displacement64() as i64,
-                    if ins.memory_base() == Register::None { if self.x64() { 8 } else { 4 } } else { ins.memory_displ_size() },
+                    if ins.memory_base() == Register::None { if lea32 { 4 } else { 8 } } else { ins.memory_displ_size() },
                     false,
                     Register::None,
                 );
-                let lea = Instruction::with2(if self.x64() { Code::Lea_r64_m } else { Code::Lea_r32_m }, dst, m).map_err(|_| "indirect branch lea")?;
+                let lea = Instruction::with2(lea_code, lea_dst, m).map_err(|_| "indirect branch lea")?;
                 let segbase = self.word(self.env.ctx + if seg_of(ins) == Register::FS { OFF_FS_BASE } else { OFF_GS_BASE });
                 let x64 = self.x64();
                 self.op(pc, 0, |a| a.add_instruction(lea).unwrap());
@@ -920,14 +939,15 @@ impl<'a> Em<'a> {
         } else {
             self.mode.bitness() as usize / 8
         };
-        if addr_size * 8 != self.mode.bitness() as usize {
+        let x64 = self.x64();
+        let addr_override_32 = x64 && addr_size == 4;
+        if !addr_override_32 && addr_size * 8 != self.mode.bitness() as usize {
             return Err("fs:/gs: with an address-size override");
         }
         let seg_off = if seg_of(ins) == Register::FS { OFF_FS_BASE } else { OFF_GS_BASE };
         let s = scratch_for(ins, self.mode).ok_or("no free scratch register")?;
         let base_idx = (base != Register::None).then(|| base.full_register().number());
         let (spill, segbase) = (self.slot(SPILL_SEG), self.word(self.env.ctx + seg_off));
-        let x64 = self.x64();
         let mut m = unanchored(ins);
         // The moffs forms (mov al/ax/eax/rax <-> [abs]) can't take a base: use the ModRM forms,
         // which have the same operand order.
@@ -945,20 +965,66 @@ impl<'a> Em<'a> {
         if let Some(c) = modrm {
             m.set_code(c);
         }
-        m.set_memory_base(if x64 { GPR64[s] } else { GPR32[s] });
-        m.set_segment_prefix(Register::None);
         // `pop m` computes its address after incrementing RSP; S was built from the old RSP.
         let mut disp = ins.memory_displacement64();
         if ins.mnemonic() == Mnemonic::Pop && matches!(base, Register::RSP | Register::ESP) {
             disp = disp.wrapping_add(ins.memory_size().size() as u64);
-            if !x64 {
+            if !x64 || addr_override_32 {
                 disp &= 0xFFFF_FFFF;
             }
         }
+        let seg = s as u8;
+        if addr_override_32 {
+            // 64-bit code with 0x67 address-size override (e.g. `mov rax, qword ptr gs:[eax]`):
+            // compute the 32-bit effective offset with a 32-bit LEA (wraps mod 2^32 and
+            // zero-extends to 64 bits, flags-free), then add the 64-bit segment base using a
+            // short-lived temporary restored before the guest memory access so fault recovery
+            // only needs `SPILL_SEG`.
+            let disp32 = disp as u32;
+            let lea_displ_size = if base == Register::None {
+                4
+            } else if disp32 == 0 && !matches!(base, Register::EBP | Register::R13D) {
+                0
+            } else if i8::try_from(disp32 as i32).is_ok() {
+                1
+            } else {
+                4
+            };
+            let ea = MemoryOperand::new(
+                base,
+                ins.memory_index(),
+                ins.memory_index_scale(),
+                disp32 as i32 as i64,
+                lea_displ_size,
+                false,
+                Register::None,
+            );
+            let lea = Instruction::with2(Code::Lea_r32_m, GPR32_ALL[s], ea).map_err(|_| "fs:/gs: 32-bit address-size lea")?;
+            let t = if s != 0 { 0 } else { 1 };
+            let spill_tmp = self.slot(SPILL_TMP);
+            m.set_memory_base(GPR64[s]);
+            m.set_memory_index(Register::None);
+            m.set_memory_index_scale(1);
+            m.set_memory_displacement64(0);
+            m.set_memory_displ_size(if matches!(GPR64[s], Register::RBP | Register::R13) { 1 } else { 0 });
+            m.set_segment_prefix(Register::None);
+            self.op(pc, 0, |a| a.mov(spill, ASM64[s]).unwrap());
+            self.op_seg(pc, seg, |a| {
+                a.add_instruction(lea).unwrap();
+                a.mov(spill_tmp, ASM64[t]).unwrap();
+                a.mov(ASM64[t], segbase).unwrap();
+                a.lea(ASM64[s], qword_ptr(ASM64[s] + ASM64[t])).unwrap();
+                a.mov(ASM64[t], spill_tmp).unwrap();
+            });
+            self.op_seg(pc, seg, |a| a.add_instruction(m).unwrap());
+            self.op(pc, 0, |a| a.mov(ASM64[s], spill).unwrap());
+            return Ok(());
+        }
+        m.set_memory_base(if x64 { GPR64[s] } else { GPR32[s] });
+        m.set_segment_prefix(Register::None);
         m.set_memory_displacement64(disp);
         // An explicit 32-bit displacement keeps the encoder from needing the original form.
         m.set_memory_displ_size(if x64 { 8 } else { 4 });
-        let seg = s as u8;
         self.op(pc, 0, |a| if x64 { a.mov(spill, ASM64[s]).unwrap() } else { a.mov(spill, ASM32[s]).unwrap() });
         self.op_seg(pc, seg, |a| {
             if x64 {
@@ -1053,6 +1119,55 @@ impl<'a> Em<'a> {
             self.op(pc, restore, |a| a.push(next as u32 as i32).unwrap());
         }
     }
+
+    /// Record an AFL-style edge transition `(prev_loc ^ cur_loc)` into the fixed edge bitmap
+    /// with branchless saturation at 255, preserving all GPRs and RFLAGS.
+    fn emit_edge_coverage(&mut self, pc: u64, map_base: u64, cur_loc: u32) {
+        let x64 = self.x64();
+        let (sa, sc, sf) = (self.slot(SPILL_RAX), self.slot(SPILL_RCX), self.slot(SPILL_FLAGS));
+        let prev_loc = dword_ptr((self.env.ctx + OFF_PREV_LOC) as u32);
+        let map = map_base as i32;
+        let next_prev = (cur_loc >> 1) as i32;
+        self.op(pc, 0, |a| {
+            if x64 {
+                a.mov(sa, rax).unwrap();
+                a.mov(sc, rcx).unwrap();
+                a.lahf().unwrap();
+                a.seto(al).unwrap();
+                a.mov(sf, rax).unwrap();
+                a.mov(ecx, prev_loc).unwrap();
+                a.xor(ecx, cur_loc as i32).unwrap();
+                a.movzx(eax, byte_ptr(rcx + map)).unwrap();
+                a.add(al, 1).unwrap();
+                a.sbb(al, 0).unwrap();
+                a.mov(byte_ptr(rcx + map), al).unwrap();
+                a.mov(prev_loc, next_prev).unwrap();
+                a.mov(rax, sf).unwrap();
+                a.add(al, 0x7F).unwrap();
+                a.sahf().unwrap();
+                a.mov(rcx, sc).unwrap();
+                a.mov(rax, sa).unwrap();
+            } else {
+                a.mov(sa, eax).unwrap();
+                a.mov(sc, ecx).unwrap();
+                a.lahf().unwrap();
+                a.seto(al).unwrap();
+                a.mov(sf, eax).unwrap();
+                a.mov(ecx, prev_loc).unwrap();
+                a.xor(ecx, cur_loc as i32).unwrap();
+                a.movzx(eax, byte_ptr(ecx + map)).unwrap();
+                a.add(al, 1).unwrap();
+                a.sbb(al, 0).unwrap();
+                a.mov(byte_ptr(ecx + map), al).unwrap();
+                a.mov(prev_loc, next_prev).unwrap();
+                a.mov(eax, sf).unwrap();
+                a.add(al, 0x7F).unwrap();
+                a.sahf().unwrap();
+                a.mov(ecx, sc).unwrap();
+                a.mov(eax, sa).unwrap();
+            }
+        });
+    }
 }
 
 const GPR64: [Register; 16] = [
@@ -1074,6 +1189,24 @@ const GPR64: [Register; 16] = [
     Register::R15,
 ];
 const GPR32: [Register; 8] = [Register::EAX, Register::ECX, Register::EDX, Register::EBX, Register::ESP, Register::EBP, Register::ESI, Register::EDI];
+const GPR32_ALL: [Register; 16] = [
+    Register::EAX,
+    Register::ECX,
+    Register::EDX,
+    Register::EBX,
+    Register::ESP,
+    Register::EBP,
+    Register::ESI,
+    Register::EDI,
+    Register::R8D,
+    Register::R9D,
+    Register::R10D,
+    Register::R11D,
+    Register::R12D,
+    Register::R13D,
+    Register::R14D,
+    Register::R15D,
+];
 const ASM64: [AsmRegister64; 16] = [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15];
 const ASM32: [AsmRegister32; 8] = [eax, ecx, edx, ebx, esp, ebp, esi, edi];
 
@@ -1429,8 +1562,14 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
     if policy.block_hook && !env.skip_block_hook {
         em.block_hook(pc);
     }
-    if let Some(slot) = env.coverage_slot {
-        em.op(pc, 0, |a| a.mov(byte_ptr(slot), 1).unwrap());
+    match env.coverage {
+        Some(CoverageTarget::BlockSlot(slot)) => {
+            em.op(pc, 0, |a| a.mov(byte_ptr(slot), 1).unwrap());
+        }
+        Some(CoverageTarget::Edge { map_base, cur_loc }) => {
+            em.emit_edge_coverage(pc, map_base, cur_loc);
+        }
+        None => {}
     }
     let mut ip = pc;
     let mut count = 0;

@@ -16,7 +16,7 @@ use crate::host::veh;
 use crate::state::*;
 use crate::state::Seg;
 use crate::stubs::{self, Stubs};
-use crate::translate::{self, Block, Env, Policy, Site, SiteKind};
+use crate::translate::{self, Block, CoverageTarget, Env, Policy, Site, SiteKind};
 use iced_x86::code_asm::{CodeAssembler, CodeLabel};
 use iced_x86::{BlockEncoderOptions, Code, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
@@ -237,12 +237,30 @@ impl Engine {
         let mut space = self.space.lock().unwrap();
         let mut owned = false;
         space.owned_in(addr, end, |_, _| owned = true);
+        #[cfg(not(target_os = "linux"))]
         if owned && !space.can_disown(addr, size) {
             return Err(Error::Occupied);
         }
         // Protect first: a failure leaves the reservations the engine's.
         space.protect(addr, size, prot, None)?;
         if owned {
+            #[cfg(target_os = "linux")]
+            space.disown_split(addr, size, |lo, hi| {
+                let mut total = 0u64;
+                let first = maps.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+                for (&s, m) in maps.range(first..hi) {
+                    if m.external {
+                        continue;
+                    }
+                    let a = s.max(lo);
+                    let b = (s + m.size).min(hi);
+                    if b > a {
+                        total += (b - a) / PAGE;
+                    }
+                }
+                total
+            });
+            #[cfg(not(target_os = "linux"))]
             space.disown(addr, size);
         }
         maps.insert(addr, Mapping { size, prot, external: true });
@@ -482,11 +500,11 @@ impl Engine {
             return Ok(());
         }
         let maps = self.maps.read().unwrap();
-        if let Some((_, mapping)) = Self::find(&maps, addr, data.len() as u64).filter(|(_, m)| m.prot.contains(Prot::W)) {
+        if let Some(prot) = Self::single_mapping_protection(&maps, addr, data.len() as u64).filter(|p| p.contains(Prot::W)) {
             // SAFETY: the maps read lock keeps the writable mapping alive throughout the copy.
             unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
             drop(maps);
-            if mapping.prot.contains(Prot::X) {
+            if prot.contains(Prot::X) {
                 self.invalidate(Some((addr, addr + data.len() as u64)), None);
             }
             return Ok(());
@@ -531,6 +549,12 @@ impl Engine {
             result = result.and(restored);
         }
         result.map_err(Error::from)
+    }
+
+    fn single_mapping_protection(maps: &BTreeMap<u64, Mapping>, addr: u64, len: u64) -> Option<Prot> {
+        let end = addr.checked_add(len)?;
+        let (&start, mapping) = maps.range(..=addr).next_back()?;
+        (end <= start.checked_add(mapping.size)?).then_some(mapping.prot)
     }
 
     /// The mappings covering `[addr, addr+len)` as (start, length, protection) pieces, or None if
@@ -664,7 +688,7 @@ impl Engine {
             return Ok(());
         }
         let maps = self.maps.read().unwrap();
-        if Self::find(&maps, addr, out.len() as u64).is_some_and(|(_, m)| m.prot.contains(Prot::R)) {
+        if Self::single_mapping_protection(&maps, addr, out.len() as u64).is_some_and(|p| p.contains(Prot::R)) {
             // SAFETY: the maps read lock keeps the readable mapping alive throughout the copy.
             unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
             return Ok(());
@@ -758,6 +782,8 @@ pub struct Vcpu {
     /// Block -> link sites patched to jump into it.
     incoming: HashMap<usize, HashSet<usize>>,
     policy: Policy,
+    edge_map: u64,
+    coverage_mode: CoverageMode,
     coverage_slots: HashMap<u64, u64>,
     coverage_pcs: Vec<u64>,
     coverage_ranges: Vec<(u64, u64)>,
@@ -979,7 +1005,9 @@ impl Vcpu {
         let base = region.base;
         let ctx_size = (core::mem::size_of::<Context>() as u64 + 0xFFF) & !0xFFF;
         let ctx = base as *mut Context;
-        let ibl = [base + ctx_size, base + ctx_size + IBL_ENTRIES * 16];
+        let edge_map = base + ctx_size;
+        assert!(edge_map.checked_add(EDGE_MAP_SIZE as u64).is_some_and(|end| end <= 0x8000_0000));
+        let ibl = [edge_map + EDGE_MAP_SIZE as u64, edge_map + EDGE_MAP_SIZE as u64 + IBL_ENTRIES * 16];
         let stub_lo = ibl[1] + IBL_ENTRIES * 16;
         let cache_lo = stub_lo + STUB_AREA;
         let mut stub_bump = Bump::new(stub_lo, cache_lo);
@@ -1041,6 +1069,8 @@ impl Vcpu {
             page_blocks: HashMap::new(),
             incoming: HashMap::new(),
             policy: Policy::default(),
+            edge_map,
+            coverage_mode: CoverageMode::Block,
             coverage_slots: HashMap::new(),
             coverage_pcs: Vec::new(),
             coverage_ranges: Vec::new(),
@@ -1249,12 +1279,49 @@ impl Vcpu {
         }
     }
 
+    /// Select inline coverage instrumentation mode (`Block` or `Edge`).
+    pub fn set_coverage_mode(&mut self, mode: CoverageMode) {
+        if self.coverage_mode != mode {
+            self.coverage_mode = mode;
+            self.clear_coverage_hits();
+            self.set_policy(|p| p.coverage_mode = mode);
+        }
+    }
+
+    pub fn coverage_mode(&self) -> CoverageMode {
+        self.coverage_mode
+    }
+
+    /// Reset the previous-location hash used by inline edge coverage (e.g. on thread switches or
+    /// snapshot restores) so consecutive executions do not form spurious cross-context edges.
+    pub fn reset_coverage_prev_loc(&mut self) {
+        self.ctx_mut().prev_loc = 0;
+    }
+
+    /// Clear all recorded inline coverage hits and reset `prev_loc`.
+    pub fn clear_coverage_hits(&mut self) {
+        self.ctx_mut().prev_loc = 0;
+        // SAFETY: `edge_map` is owned by `self.region` and `EDGE_MAP_SIZE` bytes long.
+        unsafe { core::ptr::write_bytes(self.edge_map as *mut u8, 0, EDGE_MAP_SIZE) };
+        for (slab, pcs) in self.coverage_slabs.iter().zip(self.coverage_pcs.chunks(self.coverage_slab_size)) {
+            // SAFETY: each slab holds at least `pcs.len()` bytes.
+            unsafe { core::ptr::write_bytes(slab.base as *mut u8, 0, pcs.len()) };
+        }
+    }
+
     /// Instrument block entries within half-open guest address ranges without exiting to the host.
     pub fn set_coverage_ranges(&mut self, ranges: &[(u64, u64)]) {
         if self.coverage_ranges != ranges {
-            for (&pc, &slot) in &self.coverage_slots {
-                if !ranges.iter().any(|&(start, end)| pc >= start && pc < end) {
-                    unsafe { *(slot as *mut u8) = 0 };
+            self.ctx_mut().prev_loc = 0;
+            if self.coverage_mode == CoverageMode::Edge {
+                if ranges.is_empty() {
+                    unsafe { core::ptr::write_bytes(self.edge_map as *mut u8, 0, EDGE_MAP_SIZE) };
+                }
+            } else {
+                for (&pc, &slot) in &self.coverage_slots {
+                    if !ranges.iter().any(|&(start, end)| pc >= start && pc < end) {
+                        unsafe { *(slot as *mut u8) = 0 };
+                    }
                 }
             }
             self.coverage_ranges.clear();
@@ -1264,23 +1331,77 @@ impl Vcpu {
     }
 
     pub fn coverage_slot_count(&self) -> usize {
-        self.coverage_pcs.len()
+        match self.coverage_mode {
+            CoverageMode::Block => self.coverage_pcs.len(),
+            CoverageMode::Edge => EDGE_MAP_SIZE,
+        }
     }
 
-    /// Return distinct block addresses hit since the previous drain and rearm their slots.
+    /// Return distinct block addresses (in `Block` mode) or bucketed edge feature IDs
+    /// `((edge_idx << 3) | afl_bucket)` (in `Edge` mode) hit since the previous drain, and rearm.
     pub fn take_coverage_hits(&mut self) -> Vec<u64> {
-        let mut hits = Vec::new();
-        for (slab, pcs) in self.coverage_slabs.iter().zip(self.coverage_pcs.chunks(self.coverage_slab_size)) {
-            let bytes = unsafe { core::slice::from_raw_parts_mut(slab.base as *mut u8, pcs.len()) };
-            for (&pc, byte) in pcs.iter().zip(bytes) {
-                if *byte != 0 {
-                    hits.push(pc);
-                    *byte = 0;
+        match self.coverage_mode {
+            CoverageMode::Block => {
+                let mut hits = Vec::new();
+                for (slab, pcs) in self.coverage_slabs.iter().zip(self.coverage_pcs.chunks(self.coverage_slab_size)) {
+                    let bytes = unsafe { core::slice::from_raw_parts_mut(slab.base as *mut u8, pcs.len()) };
+                    for (&pc, byte) in pcs.iter().zip(bytes) {
+                        if *byte != 0 {
+                            hits.push(pc);
+                            *byte = 0;
+                        }
+                    }
+                }
+                hits.sort_unstable();
+                hits
+            }
+            CoverageMode::Edge => {
+                let mut hits = Vec::new();
+                self.drain_edge_hits(|feature| hits.push(feature));
+                hits
+            }
+        }
+    }
+
+    /// Drain recorded coverage hits directly into `out`, returning the number written.
+    /// Caller must provide `out.len() >= self.coverage_slot_count()`.
+    pub fn take_coverage_hits_into(&mut self, out: &mut [u64]) -> usize {
+        assert!(out.len() >= self.coverage_slot_count());
+        match self.coverage_mode {
+            CoverageMode::Block => {
+                let hits = self.take_coverage_hits();
+                out[..hits.len()].copy_from_slice(&hits);
+                hits.len()
+            }
+            CoverageMode::Edge => {
+                let mut count = 0usize;
+                self.drain_edge_hits(|feature| {
+                    out[count] = feature;
+                    count += 1;
+                });
+                count
+            }
+        }
+    }
+
+    fn drain_edge_hits(&mut self, mut emit: impl FnMut(u64)) {
+        self.ctx_mut().prev_loc = 0;
+        // SAFETY: `edge_map` is 8-byte aligned and `EDGE_MAP_SIZE` (128 KiB) bytes long.
+        let words = unsafe { core::slice::from_raw_parts_mut(self.edge_map as *mut u64, EDGE_MAP_SIZE / 8) };
+        for (wi, slot) in words.iter_mut().enumerate() {
+            let w = *slot;
+            if w == 0 {
+                continue;
+            }
+            *slot = 0;
+            let base_edge = (wi * 8) as u64;
+            let bytes = w.to_le_bytes();
+            for (bi, &c) in bytes.iter().enumerate() {
+                if c != 0 {
+                    emit(((base_edge + bi as u64) << 3) | afl_hit_bucket(c));
                 }
             }
         }
-        hits.sort_unstable();
-        hits
     }
 
     /// Make `insn` exit with `Exit::Trap` instead of executing natively.
@@ -1397,24 +1518,32 @@ impl Vcpu {
             // A block from guest-writable code (or reaching into it) checks its own source.
             let checked = self.engine.is_unprotected_code(page) || self.engine.is_unprotected_code(page + PAGE);
             let engine = self.engine.clone();
-            let coverage_slot = if self.coverage_ranges.iter().any(|&(start, end)| pc >= start && pc < end) {
-                let slot = if let Some(&slot) = self.coverage_slots.get(&pc) {
-                    slot
-                } else {
-                    let index = self.coverage_pcs.len();
-                    if index.is_multiple_of(self.coverage_slab_size) {
-                        let slab = LowRegion::new(self.coverage_slab_size)
-                            .map_err(|_| Exit::Unsupported { pc, reason: "coverage slot allocation failed" })?;
-                        assert!(slab.base.checked_add(slab.size as u64).is_some_and(|end| end <= 0x8000_0000));
-                        self.coverage_slabs.push(slab);
+            let coverage = if self.coverage_ranges.iter().any(|&(start, end)| pc >= start && pc < end) {
+                match self.coverage_mode {
+                    CoverageMode::Block => {
+                        let slot = if let Some(&slot) = self.coverage_slots.get(&pc) {
+                            slot
+                        } else {
+                            let index = self.coverage_pcs.len();
+                            if index.is_multiple_of(self.coverage_slab_size) {
+                                let slab = LowRegion::new(self.coverage_slab_size)
+                                    .map_err(|_| Exit::Unsupported { pc, reason: "coverage slot allocation failed" })?;
+                                assert!(slab.base.checked_add(slab.size as u64).is_some_and(|end| end <= 0x8000_0000));
+                                self.coverage_slabs.push(slab);
+                            }
+                            let slot = self.coverage_slabs[index / self.coverage_slab_size].base
+                                + (index % self.coverage_slab_size) as u64;
+                            self.coverage_slots.insert(pc, slot);
+                            self.coverage_pcs.push(pc);
+                            slot
+                        };
+                        Some(CoverageTarget::BlockSlot(slot))
                     }
-                    let slot = self.coverage_slabs[index / self.coverage_slab_size].base
-                        + (index % self.coverage_slab_size) as u64;
-                    self.coverage_slots.insert(pc, slot);
-                    self.coverage_pcs.push(pc);
-                    slot
-                };
-                Some(slot)
+                    CoverageMode::Edge => Some(CoverageTarget::Edge {
+                        map_base: self.edge_map,
+                        cur_loc: edge_block_id(pc),
+                    }),
+                }
             } else {
                 None
             };
@@ -1428,7 +1557,7 @@ impl Vcpu {
                 executable: &exec,
                 first_site: self.sites.len(),
                 policy: &self.policy,
-                coverage_slot,
+                coverage,
                 skip_hook_at: temp.filter(|t| t.skip_hook).map(|_| pc),
                 skip_block_hook: temp.is_some_and(|t| t.skip_block_hook),
                 skip_mem_at: temp.filter(|t| t.skip_mem).map(|_| pc),
@@ -1655,6 +1784,7 @@ impl Vcpu {
     }
 
     /// Run until the guest needs the embedder.
+    /// On Windows, guest alignment checking (RFLAGS.AC) returns `Exit::Unsupported`.
     pub fn run(&mut self) -> Exit {
         let shared = self.shared.clone();
         let _thread = ThreadRegistration::new(&shared);
@@ -1753,6 +1883,11 @@ impl Vcpu {
             let resuming = self.block_resume.is_some_and(|r| !r.rebudget && (r.pc, r.mode) == (rip, cur_mode));
             if !resuming && self.budget == Some(0) && self.chunk() <= 0 {
                 return Exit::BudgetExhausted;
+            }
+            // Windows' exception dispatcher can fault on AC before VEH receives control.
+            #[cfg(windows)]
+            if self.state().rflags & (1 << 18) != 0 {
+                return Exit::Unsupported { pc: rip, reason: "alignment checking is unsupported on Windows" };
             }
             // Selector reads are translation-time constants: retranslate when they change. CS
             // follows from the mode, which translations are keyed by.
@@ -2440,9 +2575,33 @@ impl Pieces {
     }
 }
 
+#[inline]
+fn edge_block_id(pc: u64) -> u32 {
+    let mut x = pc.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x as u32) & ((EDGE_MAP_SIZE as u32) - 1)
+}
+
+#[inline]
+fn afl_hit_bucket(count: u8) -> u64 {
+    match count {
+        0 | 1 => 0,
+        2 => 1,
+        3 => 2,
+        4..=7 => 3,
+        8..=15 => 4,
+        16..=31 => 5,
+        32..=127 => 6,
+        128..=255 => 7,
+    }
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    use iced_x86::code_asm::*;
 
     #[test]
     fn coverage_slots_remain_stable_across_slab_growth_and_flush() {
@@ -2471,5 +2630,125 @@ mod coverage_tests {
         assert!(matches!(cpu.run(), Exit::Syscall { .. }));
         assert_eq!(cpu.take_coverage_hits(), vec![first]);
         assert_eq!(cpu.coverage_slot_count(), 2);
+    }
+
+    #[test]
+    fn edge_coverage_distinguishes_paths_buckets_and_preserves_flags() {
+        let engine = Engine::new().unwrap();
+        let base = 0x1C20_0000u64;
+        engine.map(base, 0x1_0000, Prot::RX).unwrap();
+
+        // Loop `rcx` times across two blocks while checking RFLAGS (OF + ZF + CF) across block entry.
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut loop_head = a.create_label();
+        let mut done = a.create_label();
+        let mut branch_b = a.create_label();
+        a.test(rax, rax).unwrap();
+        a.jnz(branch_b).unwrap();
+        a.mov(rdx, 1u64).unwrap();
+        a.jmp(loop_head).unwrap();
+        a.set_label(&mut branch_b).unwrap();
+        a.mov(rdx, 2u64).unwrap();
+        a.set_label(&mut loop_head).unwrap();
+        a.test(rcx, rcx).unwrap();
+        a.jz(done).unwrap();
+        a.dec(rcx).unwrap();
+        // Set OF=1 and CF=1 before jumping into loop_head to prove edge prologue preserves RFLAGS.
+        a.mov(r8d, 0x7FFF_FFFF).unwrap();
+        a.add(r8d, 1).unwrap(); // OF=1, SF=1
+        a.stc().unwrap(); // CF=1
+        a.jmp(loop_head).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.seto(r9b).unwrap();
+        a.setc(r10b).unwrap();
+        a.syscall().unwrap();
+        let code = a.assemble(base).unwrap();
+        engine.write(base, &code).unwrap();
+
+        let mut cpu = Vcpu::new(&engine).unwrap();
+        cpu.set_coverage_mode(CoverageMode::Edge);
+        cpu.set_coverage_ranges(&[(base, base + code.len() as u64)]);
+
+        // Path A, 1 loop iteration.
+        cpu.state_mut().rip = base;
+        cpu.state_mut().gpr[reg::RAX] = 0;
+        cpu.state_mut().gpr[reg::RCX] = 1;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        // Verify OF and CF survived the edge-coverage prologue into `loop_head` -> `done`? Note `test rcx, rcx` clears OF/CF,
+        // so test flag preservation explicitly with a dedicated jump below.
+        let hits_a_1 = cpu.take_coverage_hits();
+        assert!(!hits_a_1.is_empty());
+        assert!(hits_a_1.iter().all(|&f| f < (1 << 20)));
+
+        // Path B, 1 loop iteration -> must differ from Path A.
+        cpu.state_mut().rip = base;
+        cpu.state_mut().gpr[reg::RAX] = 1;
+        cpu.state_mut().gpr[reg::RCX] = 1;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        let hits_b_1 = cpu.take_coverage_hits();
+        assert_ne!(hits_a_1, hits_b_1);
+
+        // Path A, 10 loop iterations -> must land in a different AFL hit-count bucket than 1 iteration.
+        cpu.state_mut().rip = base;
+        cpu.state_mut().gpr[reg::RAX] = 0;
+        cpu.state_mut().gpr[reg::RCX] = 10;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        let hits_a_10 = cpu.take_coverage_hits();
+        assert_ne!(hits_a_1, hits_a_10);
+
+        // Path A, 300 loop iterations -> saturation at 255 (must NOT wrap 256 -> 0 and lose the edge!).
+        cpu.state_mut().rip = base;
+        cpu.state_mut().gpr[reg::RAX] = 0;
+        cpu.state_mut().gpr[reg::RCX] = 300;
+        assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+        let hits_a_300 = cpu.take_coverage_hits();
+        assert!(hits_a_300.iter().any(|&f| (f & 7) == 7), "saturated loop edge must hit bucket 7");
+    }
+
+    #[test]
+    fn edge_coverage_preserves_rflags_x64_and_x86() {
+        for (bits, base) in [(64u32, 0x1C30_0000u64), (32u32, 0x1C31_0000u64)] {
+            let engine = Engine::new().unwrap();
+            engine.map(base, 0x1_0000, Prot::RX).unwrap();
+            let mut a = CodeAssembler::new(bits).unwrap();
+            let mut target = a.create_label();
+            // Set OF=1, SF=1, CF=1, ZF=0, then jump to a separate covered basic block and read flags.
+            a.mov(eax, 0x7FFF_FFFFu32).unwrap();
+            a.add(eax, 1).unwrap(); // OF=1, SF=1, ZF=0, AF=1, PF=1
+            a.stc().unwrap(); // CF=1
+            a.jmp(target).unwrap();
+            a.nop().unwrap();
+            a.set_label(&mut target).unwrap();
+            a.seto(bl).unwrap();
+            a.setc(bh).unwrap();
+            a.sets(dl).unwrap();
+            a.setz(dh).unwrap();
+            if bits == 64 {
+                a.syscall().unwrap();
+            } else {
+                a.sysenter().unwrap();
+            }
+            let code = a.assemble(base).unwrap();
+            engine.write(base, &code).unwrap();
+
+            let mut cpu = Vcpu::new(&engine).unwrap();
+            if bits == 32 {
+                cpu.set_mode(Mode::X86);
+            }
+            cpu.set_coverage_mode(CoverageMode::Edge);
+            cpu.set_coverage_ranges(&[(base, base + code.len() as u64)]);
+            cpu.state_mut().rip = base;
+            cpu.state_mut().gpr[reg::RBX] = 0;
+            cpu.state_mut().gpr[reg::RDX] = 0;
+            assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+            let rbx_val = cpu.state().gpr[reg::RBX];
+            let rdx_val = cpu.state().gpr[reg::RDX];
+            assert_eq!(rbx_val & 0xFF, 1, "OF must be preserved in {bits}-bit mode");
+            assert_eq!((rbx_val >> 8) & 0xFF, 1, "CF must be preserved in {bits}-bit mode");
+            assert_eq!(rdx_val & 0xFF, 1, "SF must be preserved in {bits}-bit mode");
+            assert_eq!((rdx_val >> 8) & 0xFF, 0, "ZF must be preserved in {bits}-bit mode");
+            let hits = cpu.take_coverage_hits();
+            assert_eq!(hits.len(), 2, "entry and jump target blocks must each record an edge in {bits}-bit mode");
+        }
     }
 }

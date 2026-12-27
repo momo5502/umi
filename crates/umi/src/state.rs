@@ -194,6 +194,16 @@ pub enum TrapInsn {
     Xgetbv,
 }
 
+/// Inline execution-coverage instrumentation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CoverageMode {
+    /// Record each covered block PC in a per-block byte slot.
+    #[default]
+    Block,
+    /// Record AFL-style `(prev_loc ^ cur_loc)` hit counts in a fixed 128 KiB edge map.
+    Edge,
+}
+
 impl Exit {
     /// The guest instruction the exit is about, if any.
     pub fn pc(&self) -> Option<u64> {

@@ -302,6 +302,46 @@ impl Space {
         true
     }
 
+    /// Page-granular Linux disown: splits any reservation extending outside `[addr, addr+size)` so
+    /// external mappings can take over an unmapped sub-range inside a larger host reservation.
+    pub fn disown_split(&mut self, addr: u64, size: u64, mut mapped_pages: impl FnMut(u64, u64) -> u64) {
+        let (lo, hi) = (addr & !(GRANULE - 1), (addr + size + GRANULE - 1) & !(GRANULE - 1));
+        let pins: Vec<(u64, u64)> = self.pins.range(..hi).filter(|(_, &e)| e > lo).map(|(&b, &e)| (b, e)).collect();
+        for (b, e) in pins {
+            self.pins.remove(&b);
+            if b < lo {
+                self.pins.insert(b, lo);
+            }
+            if e > hi {
+                self.pins.insert(hi, e);
+            }
+        }
+        let mut overlapping = Vec::new();
+        self.owned_in(lo, hi, |b, e| overlapping.push((b, e)));
+        for (b, e) in overlapping {
+            self.res.remove(&b).unwrap();
+            let cut_lo = b.max(lo);
+            let cut_hi = e.min(hi);
+            self.handed.insert(cut_lo, cut_hi);
+            if b < lo {
+                let pages = mapped_pages(b, lo);
+                if pages == 0 && !self.pinned(b, lo - b) {
+                    release(b, lo - b);
+                } else {
+                    self.res.insert(b, Reservation { size: lo - b, pages });
+                }
+            }
+            if e > hi {
+                let pages = mapped_pages(hi, e);
+                if pages == 0 && !self.pinned(hi, e - hi) {
+                    release(hi, e - hi);
+                } else {
+                    self.res.insert(hi, Reservation { size: e - hi, pages });
+                }
+            }
+        }
+    }
+
     fn host_areas(&self, lo: u64, hi: u64) -> Option<Vec<(u64, u64, i32, bool)>> {
         if self.fail_next_query.swap(false, core::sync::atomic::Ordering::Relaxed) {
             return None;
