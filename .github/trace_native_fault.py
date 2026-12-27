@@ -43,7 +43,7 @@ def memory(process, address, length):
     k.ReadProcessMemory(process, address, buffer, length, c.byref(copied))
     return buffer.raw[:copied.value]
 
-name = 'fault_exit_clears_host_ac_and_df_without_changing_guest_flags'
+name = sys.argv[2] if len(sys.argv) > 2 else 'fault_exit_clears_host_ac_and_df_without_changing_guest_flags'
 environment = os.environ.copy()
 environment['UMI_REVIEW_HOST_FLAGS_CHILD'] = name
 child = subprocess.Popen([sys.argv[1], '--exact', name, '--nocapture'], env=environment, creationflags=2)
