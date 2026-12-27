@@ -1458,7 +1458,9 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
             // SAFETY: [ip, ip+len) is mapped guest memory (checked above) and host-readable.
             unsafe { core::slice::from_raw_parts(ip as *const u8, len) }
         };
-        let mut dec = Decoder::with_ip(mode.bitness(), bytes, ip, DecoderOptions::NONE);
+        let mut instruction_bytes = [0; 15];
+        instruction_bytes[..len].copy_from_slice(bytes);
+        let mut dec = Decoder::with_ip(mode.bitness(), &instruction_bytes[..len], ip, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() {
             if count > 0 {
@@ -1619,8 +1621,10 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
                         em.exit_site(ip, Exit::Unsupported { pc: ip, reason: r }, ip);
                         break;
                     }
-                } else {
+                } else if ins.is_ip_rel_memory_operand() {
                     em.op(ip, 0, |a| a.add_instruction(unanchored(&ins)).unwrap());
+                } else {
+                    em.op(ip, 0, |a| a.db(&instruction_bytes[..ins.len()]).unwrap());
                 }
                 // Checked code: a store may have changed the rest of this block's source.
                 if env.checked && writes_memory(&ins) {
@@ -1778,16 +1782,14 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
         }
     }
 
-    let res = em
+    let mut res = em
         .a
         .assemble_options(host_ip, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
         .map_err(|e| {
             if cfg!(debug_assertions) { eprintln!("umi: block encoding failed: {e}"); }
             Exit::Unsupported { pc: block_pc, reason: "block encoding failed" }
         })?;
-    let mut code = res.inner.code_buffer.clone();
-    let offsets = res.inner.new_instruction_offsets.clone();
-    debug_assert_eq!(offsets.len(), em.metas.len());
+    let mut code = core::mem::take(&mut res.inner.code_buffer);
     if counted {
         // Patch the budget charge markers with the block's instruction count.
         let n = guest_pcs.len() as i32;
@@ -1824,6 +1826,8 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
     let entry_offset = em.entry.map_or(0, |l| (res.label_ip(&l).unwrap() - host_ip) as u32);
+    let offsets = res.inner.new_instruction_offsets;
+    debug_assert_eq!(offsets.len(), em.metas.len());
     Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end, snapshot, trappable: em.trappable })
 }
 
