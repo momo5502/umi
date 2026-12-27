@@ -297,6 +297,31 @@ fn a_zero_budget_set_in_the_block_hook_stops_before_the_block() {
 }
 
 #[test]
+fn reapplying_the_same_budget_in_the_block_hook_recharges_the_block() {
+    let mut g = guest(0x0FBA_0000, Mode::X64, |a| {
+        let first = label(a);
+        a.mov(eax, 1).unwrap();
+        a.add(eax, 2).unwrap();
+        a.syscall().unwrap();
+        vec![first]
+    });
+    let first = g.at[0];
+    g.cpu.set_budget(Some(3));
+    g.cpu.set_block_hook(true);
+    assert!(matches!(g.cpu.run(), Exit::Block { pc, insns: 3, .. } if pc == first));
+    assert_eq!(g.cpu.budget_left(), Some(0));
+    g.cpu.set_budget(Some(0));
+    assert_eq!(g.cpu.run(), Exit::BudgetExhausted);
+    assert_eq!(g.cpu.state().rip, first);
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 0);
+    g.cpu.set_budget(Some(3));
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(g.cpu.state().gpr[reg::RAX], 3);
+    assert_eq!(g.cpu.budget_left(), Some(0));
+    assert_eq!(g.cpu.stats.block_hook_exits, 1);
+}
+
+#[test]
 fn a_smaller_budget_set_in_the_block_hook_is_kept_exactly() {
     let mut g = guest(0x0FB4_0000, Mode::X64, |a| {
         let first = label(a);

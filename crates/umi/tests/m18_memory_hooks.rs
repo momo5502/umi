@@ -140,6 +140,40 @@ fn overlap_reports_the_whole_access_and_misses_and_empty_ranges_do_not_fire() {
 }
 
 #[test]
+fn repeated_and_changed_watch_ranges_preserve_a_pending_memory_resume() {
+    let mut g = guest(0x0FF8_0000, Mode::X64, |a| {
+        let first = label(a);
+        a.inc(dword_ptr(rbx)).unwrap();
+        let second = label(a);
+        a.inc(dword_ptr(rbx + 0x1000)).unwrap();
+        let end = label(a);
+        a.syscall().unwrap();
+        vec![first, second, end]
+    });
+    let [first, second, end] = g.at[..] else { unreachable!() };
+    g.cpu.set_memory_watch(W, &[(g.data, g.data + 4)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: first, next: second });
+    let first_events = events(&g.cpu);
+    assert_eq!(first_events, vec![(W, g.data, 4, 1u32.to_le_bytes().to_vec())]);
+    g.cpu.set_memory_watch(W, &[(g.data, g.data + 4), (9, 9), (10, 9)]);
+    assert_eq!(events(&g.cpu), first_events);
+    g.cpu.set_memory_watch(W, &[(g.data + 0x1000, g.data + 0x1004)]);
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: second, next: end });
+    assert_eq!(events(&g.cpu), vec![(W, g.data + 0x1000, 4, 1u32.to_le_bytes().to_vec())]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    g.cpu.state_mut().rip = first;
+    assert_eq!(g.cpu.run(), Exit::Memory { pc: second, next: end });
+    assert_eq!(events(&g.cpu), vec![(W, g.data + 0x1000, 4, 2u32.to_le_bytes().to_vec())]);
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    g.cpu.set_memory_watch(W, &[]);
+    g.cpu.state_mut().rip = first;
+    assert!(matches!(g.cpu.run(), Exit::Syscall { .. }));
+    let mut first_value = [0; 4];
+    g.engine.read(g.data, &mut first_value).unwrap();
+    assert_eq!(u32::from_le_bytes(first_value), 3);
+}
+
+#[test]
 fn the_callback_can_redirect_and_the_budget_counts_each_instruction_once() {
     let mut g = guest(0x0FCC_0000, Mode::X64, |a| {
         let first = label(a);

@@ -118,3 +118,26 @@ fn removing_the_hook_that_just_fired_then_stopping_keeps_every_instruction() {
     assert!(matches!(cpu.run(), Exit::Syscall { .. }));
     assert_eq!(cpu.state().gpr[reg::RAX], 3);
 }
+
+#[test]
+fn budget_changes_while_stoppable_preserve_exact_limits_and_stop_requests() {
+    let base = 0x0C34_0000;
+    let (_e, mut cpu) = guest(base, |a| {
+        a.mov(eax, 1).unwrap();
+        a.add(eax, 2).unwrap();
+        a.syscall().unwrap();
+    });
+    cpu.set_stoppable(true);
+    cpu.set_budget(Some(1));
+    assert_eq!(run_from(&mut cpu, base), Exit::BudgetExhausted);
+    assert_eq!(cpu.state().gpr[reg::RAX], 1);
+    assert_eq!(cpu.budget_left(), Some(0));
+    cpu.set_budget(None);
+    cpu.set_budget(None);
+    cpu.stop_handle().stop();
+    assert_eq!(cpu.run(), Exit::Stopped);
+    assert_eq!(cpu.state().gpr[reg::RAX], 1);
+    cpu.set_stoppable(false);
+    assert!(matches!(cpu.run(), Exit::Syscall { .. }));
+    assert_eq!(cpu.state().gpr[reg::RAX], 3);
+}
