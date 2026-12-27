@@ -40,7 +40,20 @@ pub fn install() {
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+// Clear live guest flags before Rust's prologue or exception-handler code can access host memory.
+#[unsafe(naked)]
+unsafe extern "system" fn handler(_info: *mut EXCEPTION_POINTERS) -> i32 {
+    core::arch::naked_asm!(
+        "pushfq",
+        "and qword ptr [rsp], {mask}",
+        "popfq",
+        "jmp {body}",
+        mask = const !(0x40000_i32 | 0x400_i32),
+        body = sym handle_exception,
+    );
+}
+
+unsafe extern "system" fn handle_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     // Host GS (and with it TLS) is never changed while guest code runs, so TLS is usable here.
     let ctx = CURRENT.with(|c| c.get());
     if ctx.is_null() {
