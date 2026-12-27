@@ -1162,13 +1162,15 @@ impl Vcpu {
     }
 
     fn set_policy(&mut self, f: impl FnOnce(&mut Policy)) {
-        let mut p = self.policy.clone();
-        f(&mut p);
-        p.counted = self.budget.is_some() || self.stoppable;
-        if p != self.policy {
-            self.policy = p;
-            self.stats.policy_flushes += 1;
-            self.flush();
+        f(&mut self.policy);
+        self.stats.policy_flushes += 1;
+        self.flush();
+    }
+
+    fn sync_counted_policy(&mut self) {
+        let counted = self.budget.is_some() || self.stoppable;
+        if self.policy.counted != counted {
+            self.set_policy(|p| p.counted = counted);
         }
     }
 
@@ -1182,7 +1184,7 @@ impl Vcpu {
             r.rebudget = true;
         }
         self.ctx_mut().remaining = 0;
-        self.set_policy(|_| {});
+        self.sync_counted_policy();
     }
 
     /// Instructions left in the budget, if one is set.
@@ -1193,7 +1195,7 @@ impl Vcpu {
     /// Poll for `StopHandle::stop` at every block entry (a few instructions per block).
     pub fn set_stoppable(&mut self, on: bool) {
         self.stoppable = on;
-        self.set_policy(|_| {});
+        self.sync_counted_policy();
     }
 
     /// Exit with `Exit::Hook` before executing any instruction in `[start, end)`.
@@ -1222,7 +1224,9 @@ impl Vcpu {
 
     /// Exit with `Exit::Hook` before every instruction (slow).
     pub fn set_global_exec_hook(&mut self, on: bool) {
-        self.set_policy(|p| p.global_hook = on);
+        if self.policy.global_hook != on {
+            self.set_policy(|p| p.global_hook = on);
+        }
     }
 
     /// Exit with `Exit::Block` when a guest block reaches its entry, after its stop, budget and
@@ -1230,7 +1234,9 @@ impl Vcpu {
     /// stop or cut short is reported once it gets past them. The embedder may still redirect `rip`
     /// or stop before the block's body runs.
     pub fn set_block_hook(&mut self, on: bool) {
-        self.set_policy(|p| p.block_hook = on);
+        if self.policy.block_hook != on {
+            self.set_policy(|p| p.block_hook = on);
+        }
     }
 
     /// Make `insn` exit with `Exit::Trap` instead of executing natively.

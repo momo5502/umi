@@ -118,7 +118,13 @@ impl Vcpu {
     /// watched access it made (`memory_events`). Replaces the ranges of that kind. Only turning
     /// watching on or off as a whole changes the translations.
     pub fn set_memory_watch(&mut self, kind: MemAccess, ranges: &[(u64, u64)]) {
-        self.watch[kind as usize] = ranges.iter().copied().filter(|&(s, e)| s < e).collect();
+        let ranges = ranges.iter().copied().filter(|&(s, e)| s < e);
+        let watch = &mut self.watch[kind as usize];
+        if watch.iter().copied().eq(ranges.clone()) {
+            return;
+        }
+        watch.clear();
+        watch.extend(ranges);
         let on = self.watch.iter().any(|w| !w.is_empty());
         let ranges: Vec<(u64, u64)> = self.watch.iter().flatten().copied().collect();
         let c = self.ctx_mut();
@@ -137,7 +143,9 @@ impl Vcpu {
                 *slot = if *slot == WATCH_EMPTY || *slot == page { page } else { WATCH_COLLISION };
             }
         }
-        self.set_policy(|p| p.mem_watch = on);
+        if self.policy.mem_watch != on {
+            self.set_policy(|p| p.mem_watch = on);
+        }
     }
 
     /// The watched accesses of the instruction the last `Exit::Memory` reported, in order.
