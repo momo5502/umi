@@ -71,3 +71,22 @@ fn emulated_far_return_stack_access_crosses_adjacent_writable_mappings() {
     assert!(matches!(exit, Exit::Syscall { pc, .. } if pc == target), "{exit:?}");
     assert_eq!(cpu.state().gpr[reg::RSP], boundary + 6);
 }
+
+#[test]
+fn public_memory_access_spans_mappings_but_not_gaps() {
+    let base = 0x0ee0_0000;
+    let engine = Engine::new().unwrap();
+    engine.map(base, 0x1000, Prot::RW).unwrap();
+    engine.map(base + 0x1000, 0x1000, Prot::R).unwrap();
+    let bytes = [1, 2, 3, 4];
+    engine.write(base + 0xffe, &bytes).unwrap();
+    let mut out = [0; 4];
+    engine.read(base + 0xffe, &mut out).unwrap();
+    assert_eq!(out, bytes);
+    assert!(matches!(engine.write(base + 0x1fff, &[5, 6]), Err(umi::Error::NotMapped)));
+    assert!(matches!(engine.read(base + 0x1fff, &mut out[..2]), Err(umi::Error::NotMapped)));
+    assert_eq!(out, bytes);
+    let mut last = [0];
+    engine.read(base + 0x1fff, &mut last).unwrap();
+    assert_eq!(last, [0]);
+}

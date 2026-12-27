@@ -482,6 +482,15 @@ impl Engine {
             return Ok(());
         }
         let maps = self.maps.read().unwrap();
+        if let Some((_, mapping)) = Self::find(&maps, addr, data.len() as u64).filter(|(_, m)| m.prot.contains(Prot::W)) {
+            // SAFETY: the maps read lock keeps the writable mapping alive throughout the copy.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
+            drop(maps);
+            if mapping.prot.contains(Prot::X) {
+                self.invalidate(Some((addr, addr + data.len() as u64)), None);
+            }
+            return Ok(());
+        }
         let pieces = Self::walk(&maps, addr, data.len() as u64).ok_or(Error::NotMapped)?;
         // SAFETY: mapped guest memory (held `maps`); every piece is already or temporarily
         // host-writable.
@@ -655,6 +664,11 @@ impl Engine {
             return Ok(());
         }
         let maps = self.maps.read().unwrap();
+        if Self::find(&maps, addr, out.len() as u64).is_some_and(|(_, m)| m.prot.contains(Prot::R)) {
+            // SAFETY: the maps read lock keeps the readable mapping alive throughout the copy.
+            unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
+            return Ok(());
+        }
         let pieces = Self::walk(&maps, addr, out.len() as u64).ok_or(Error::NotMapped)?;
         let hidden = |p: Prot| !p.contains(Prot::R);
         if !pieces.iter().any(|&(_, _, p)| hidden(p)) {
@@ -1462,6 +1476,9 @@ impl Vcpu {
 
     /// Apply queued code changes: drop exactly the translations with code in the changed ranges.
     fn drain_invalidations(&mut self) {
+        if !self.shared.pending_flag.load(Ordering::SeqCst) {
+            return;
+        }
         let pending = {
             let mut q = self.shared.pending.lock().unwrap();
             self.shared.pending_flag.store(false, Ordering::SeqCst);
