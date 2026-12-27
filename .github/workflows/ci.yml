@@ -12,7 +12,10 @@ jobs:
       - name: Build
         run: cargo build --workspace --release --locked
       - name: Native fault diagnostics
-        run: cargo test -p umi --test review_host_flags --release --locked -- --nocapture
+        run: |
+          $artifacts = cargo test -p umi --test review_host_flags --release --locked --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'review_host_flags' -and $_.executable }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/trace_native_fault.py $artifacts[-1].executable
       - name: Tests
         run: cargo test --workspace --release --locked
       - name: Clippy
