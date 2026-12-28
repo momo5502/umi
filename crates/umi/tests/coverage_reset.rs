@@ -40,6 +40,23 @@ fn clearing_coverage_discards_prior_execution_and_caller_buffer_drain_rearms() {
 }
 
 #[test]
+fn block_buffer_drain_sorts_reverse_discovery_and_rearms_every_hit() {
+    let base = 0x34300000;
+    let (_engine, mut cpu) = guest(base, CoverageMode::Block);
+    run(&mut cpu, base + 0x1000);
+    run(&mut cpu, base);
+    let mut output = [u64::MAX; 4];
+    assert_eq!(cpu.take_coverage_hits_into(&mut output), 2);
+    assert_eq!(output, [base, base + 0x1000, u64::MAX, u64::MAX]);
+    assert_eq!(cpu.take_coverage_hits_into(&mut output), 0);
+    assert_eq!(output, [base, base + 0x1000, u64::MAX, u64::MAX]);
+    run(&mut cpu, base);
+    assert_eq!(cpu.take_coverage_hits_into(&mut output), 1);
+    assert_eq!(output, [base, base + 0x1000, u64::MAX, u64::MAX]);
+}
+
+
+#[test]
 fn resetting_edge_history_preserves_pending_hits_without_linking_contexts() {
     let base = 0x34200000;
     let (_engine, mut cpu) = guest(base, CoverageMode::Edge);

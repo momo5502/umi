@@ -119,7 +119,7 @@ impl Block {
 #[derive(Clone, Copy, Debug)]
 pub enum CoverageTarget {
     /// Record a covered block entry by storing 1 into a per-block byte slot.
-    BlockSlot(u64),
+    Block,
     /// Record an AFL-style edge transition into a fixed `EDGE_MAP_SIZE` map at `map_base`.
     Edge { map_base: u64, cur_loc: u32 },
 }
@@ -191,6 +191,8 @@ const ADD_MARK: i32 = 0x5EAD_0002;
 
 pub struct Output {
     pub code: Vec<u8>,
+    /// Absolute disp32 of the block-coverage store, patched before the block is published.
+    pub coverage_slot_offset: Option<usize>,
     pub offsets: Vec<u32>,
     pub metas: Vec<Meta>,
     /// New sites, with `patch` as an offset into `code` (rebased by the caller).
@@ -237,6 +239,7 @@ struct Em<'a> {
     trappable: bool,
     /// Where the block continues after its basic-block hook exit.
     block_body: Option<CodeLabel>,
+    coverage_store: Option<CodeLabel>,
 }
 
 impl<'a> Em<'a> {
@@ -256,6 +259,7 @@ impl<'a> Em<'a> {
             checks: Vec::new(),
             trappable: false,
             block_body: None,
+            coverage_store: None,
         }
     }
 
@@ -1563,8 +1567,13 @@ pub fn translate(env: &Env, pc: u64, mode: Mode, host_ip: u64) -> Result<Output,
         em.block_hook(pc);
     }
     match env.coverage {
-        Some(CoverageTarget::BlockSlot(slot)) => {
-            em.op(pc, 0, |a| a.mov(byte_ptr(slot), 1).unwrap());
+        Some(CoverageTarget::Block) => {
+            let mut store = em.a.create_label();
+            em.op(pc, 0, |a| {
+                a.set_label(&mut store).unwrap();
+                a.mov(byte_ptr(0u64), 1).unwrap();
+            });
+            em.coverage_store = Some(store);
         }
         Some(CoverageTarget::Edge { map_base, cur_loc }) => {
             em.emit_edge_coverage(pc, map_base, cur_loc);
@@ -1970,9 +1979,17 @@ fn finish(mut em: Em, host_ip: u64, block_pc: u64, guest_pcs: Vec<u64>, counted:
     sites.sort_by_key(|s| s.0);
     debug_assert!(sites.iter().enumerate().all(|(i, s)| s.0 == em.env.first_site + i));
     let entry_offset = em.entry.map_or(0, |l| (res.label_ip(&l).unwrap() - host_ip) as u32);
+    let coverage_slot_offset = em.coverage_store.map(|label| {
+        let offset = (res.label_ip(&label).unwrap() - host_ip) as usize;
+        let mut decoder = Decoder::with_ip(mode.bitness(), &code[offset..], host_ip + offset as u64, DecoderOptions::NONE);
+        let instruction = decoder.decode();
+        let constants = decoder.get_constant_offsets(&instruction);
+        debug_assert_eq!(constants.displacement_size(), 4);
+        offset + constants.displacement_offset()
+    });
     let offsets = res.inner.new_instruction_offsets;
     debug_assert_eq!(offsets.len(), em.metas.len());
-    Ok(Output { code, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end, snapshot, trappable: em.trappable })
+    Ok(Output { code, coverage_slot_offset, offsets, metas: em.metas, sites: sites.into_iter().map(|s| s.1).collect(), guest_pcs, counted, entry_offset, source_end: em.source_end, snapshot, trappable: em.trappable })
 }
 
 /// The IBL miss stub for `mode` (target in RCX, RAX/RCX spilled): what empty table entries point to.
